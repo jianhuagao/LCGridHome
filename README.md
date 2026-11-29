@@ -29,3 +29,7 @@
 ## 卸载
 
 删掉 LC 私有 `Documents/Tweaks` 里的 `LCGridHome.dylib`，重开 LC。
+
+## 许可证
+
+本项目以 [GNU Affero General Public License v3.0（AGPL-3.0）](LICENSE) 开源，与宿主 LiveContainer 的许可证一致。
