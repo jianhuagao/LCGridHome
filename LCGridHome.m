@@ -404,14 +404,21 @@ static void LGParseSourceJSON(NSData *data, NSURL *baseURL, NSMutableDictionary 
         if (![entry isKindOfClass:NSDictionary.class]) continue;
         NSString *bid = LGString(entry[@"bundleIdentifier"]);
         if (!bid.length) continue;
-        NSString *ver = nil, *dl = nil;
+        NSString *ver = nil, *dl = nil, *news = nil, *date = nil;
         NSArray *versions = entry[@"versions"];
         if ([versions isKindOfClass:NSArray.class]) {
             for (id ve in versions) {
                 if (![ve isKindOfClass:NSDictionary.class]) continue;
                 NSString *vv = LGString(ve[@"version"]);
                 NSString *dd = LGString(ve[@"downloadURL"]);
-                if (LGVersionLooksReal(vv) && dd.length) { ver = vv; dl = dd; break; }
+                if (LGVersionLooksReal(vv) && dd.length) {
+                    ver = vv; dl = dd;
+                    // 更新内容与发布日期跟中选版本条目走（多源时与版本号、
+                    // 下载地址同出一源，不串源）
+                    news = LGString(ve[@"localizedDescription"]);
+                    date = LGString(ve[@"date"]);
+                    break;
+                }
             }
         }
         if (!ver) {
@@ -429,6 +436,7 @@ static void LGParseSourceJSON(NSData *data, NSURL *baseURL, NSMutableDictionary 
         if (keptInfo && LGCompareVersion(ver, LGString(keptInfo[@"version"])) != NSOrderedDescending) continue;
         out[bid] = @{ @"version": ver, @"source": sourceName,
                       @"downloadURL": dlURL.absoluteString,
+                      @"news": news ?: @"", @"date": date ?: @"",
                       @"name": LGString(entry[@"name"]) ?: @"" };
     }
 }
@@ -1609,7 +1617,7 @@ static void LGNoteManualHide(void);
     l.numberOfLines = 0;
     l.font = [UIFont systemFontOfSize:12];
     l.textColor = UIColor.secondaryLabelColor;
-    l.text = @"点「更新」后走 LC 自己的安装流程（与在「源」页点安装相同），安装进度请回原列表查看。已经装好最新版、只是版本号对不上的，左滑该行选「忽略此版本」即可，出了更高版本才会再提醒。";
+    l.text = @"点某一行可查看该版本的更新内容（源提供的更新说明），弹窗里可直接更新；点「更新」后走 LC 自己的安装流程（与在「源」页点安装相同），安装进度请回原列表查看。已经装好最新版、只是版本号对不上的，左滑该行选「忽略此版本」即可，出了更高版本才会再提醒。";
     [l sizeToFit];
     CGRect f = l.frame; f.origin.x = 16; f.origin.y = 12; f.size.width = UIScreen.mainScreen.bounds.size.width - 32; l.frame = f;
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, CGRectGetMaxY(f) + 12)];
@@ -1632,12 +1640,9 @@ static void LGNoteManualHide(void);
     CGRect f = btn.frame; f.size.width += 16; btn.frame = f;
     [btn addTarget:self action:@selector(updateTapped:) forControlEvents:UIControlEventTouchUpInside];
     cell.accessoryView = btn;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;
 }
-- (void)updateTapped:(UIButton *)sender {
-    if (sender.tag < 0 || sender.tag >= (NSInteger)self.items.count) return;
-    NSDictionary *u = self.items[sender.tag];
+- (void)installUpdate:(NSDictionary *)u {
     NSURL *url = [NSURL URLWithString:LGString(u[@"downloadURL"])];
     if (!url) return;
     // 与 LC「源」页点安装发的完全相同：LCAppListView 收到后走 installFromUrl
@@ -1648,6 +1653,27 @@ static void LGNoteManualHide(void);
     if (LGString(u[@"bundle"]).length) [LGUpdateMap removeObjectForKey:LGString(u[@"bundle"])];
     LGNotifyUpdatesChanged();
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)updateTapped:(UIButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.items.count) return;
+    [self installUpdate:self.items[sender.tag]];
+}
+
+// 点行查看该版本的更新内容（源 JSON 里版本条目的 localizedDescription，
+// 解析时跟版本号同条目取下；源没写的显示未提供）。弹窗里可直接更新。
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.items.count) return;
+    NSDictionary *u = self.items[indexPath.row];
+    NSString *news = [LGString(u[@"news"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *msg = news.length ? news : @"源未提供更新说明。";
+    NSString *date = LGString(u[@"date"]);
+    if (date.length >= 10) msg = [NSString stringWithFormat:@"%@\n\n发布于 %@", msg, [date substringToIndex:10]];
+    NSString *title = [NSString stringWithFormat:@"%@ %@ → %@", LGString(u[@"title"]), LGString(u[@"installedVersion"]), LGString(u[@"version"])];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self installUpdate:u]; }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 // 左滑「忽略此版本」：已经装好最新包、只是上游版本字符串没涨这类
