@@ -220,7 +220,7 @@ static NSArray<NSDictionary *> *LGScanApps(void) {
             NSString *folder = [root stringByAppendingPathComponent:entry];
             NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"LCAppInfo.plist"]];
             if (![lc isKindOfClass:NSDictionary.class]) continue;
-            if (LGFlag(lc[@"isHidden"])) continue; // 隐藏 App 不进网格（LC 里需解锁，原列表处理）
+            BOOL hiddenApp = LGFlag(lc[@"isHidden"]); // 隐藏 App 先收下打标志，显示与否由解锁状态决定（见 applyFilter）
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"Info.plist"]];
             if (![info isKindOfClass:NSDictionary.class]) continue;
             NSString *canonical = [[folder stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -279,6 +279,7 @@ static NSArray<NSDictionary *> *LGScanApps(void) {
             [list addObject:@{@"path": entry, @"title": title, @"uuid": uuid ?: @"",
                               @"bundle": bundle ?: @"", @"folder": folder, @"shared": @(shared),
                               @"locked": @(locked), @"builtin": @NO, @"classicOnly": @(classicOnly),
+                              @"hidden": @(hiddenApp),
                               @"needsContainer": @(needsContainer),
                               @"jit": @(jit), @"is32": @(is32),
                               @"jitScript": LGString(lc[@"jitLaunchScriptJs"]) ?: @"",
@@ -299,7 +300,7 @@ static NSArray<NSDictionary *> *LGScanApps(void) {
             [fm fileExistsAtPath:ss isDirectory:&isDir] && isDir) {
             [list addObject:@{@"path": @"builtinSideStore", @"title": @"SideStore", @"uuid": @"builtin",
                               @"bundle": @"builtinSideStore", @"folder": ss, @"shared": @NO,
-                              @"locked": @NO, @"builtin": @YES, @"classicOnly": @NO, @"needsContainer": @NO, @"mtSpecified": @0,
+                              @"locked": @NO, @"builtin": @YES, @"classicOnly": @NO, @"needsContainer": @NO, @"mtSpecified": @0, @"hidden": @NO,
                               @"jit": @NO, @"is32": @NO, @"jitScript": @"", @"version": @"", @"defaultClassicMode": @0,
                               @"lastLaunched": NSNull.null, @"installedAt": NSNull.null,
                               @"launchable": @YES, @"status": @""}];
@@ -1599,6 +1600,7 @@ static void LGSetFloatButtonVisible(BOOL visible);
 static UIContextMenuConfiguration *LGBorrowedMenuConfiguration(NSDictionary *app);
 static void LGSyncOriginalList(NSInteger firstVisibleIndex);
 static void LGNoteManualHide(void);
+static void LGEnforceOriginalSearchHidden(BOOL hidden);
 
 // 更新列表页：列出可更新的 App，点「更新」把下载地址交给 LC 自己的
 // 安装流程（与在 LC「源」页点安装走的是同一个 InstallAppNotification）。
@@ -1709,7 +1711,67 @@ static void LGNoteManualHide(void);
 @property (nonatomic, strong) NSLayoutConstraint *updateBannerHeight;
 @property (nonatomic, assign) NSTimeInterval lastSyncTime;
 @property (nonatomic, assign) NSInteger lastSyncIndex;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) NSLayoutConstraint *titleHeightC;
+@property (nonatomic, assign) BOOL hideOwnTitle;
+@property (nonatomic, weak) UILabel *hostTitleLabel;
+@property (nonatomic, strong) UILabel *counterLabel;
+@property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
+
+// 在导航栏层级里找大标题视图（_UINavigationBarLargeTitleView）：
+// LC 的导航栏自带大标题「App」。iOS 17 上它完整排在网格上方，与网格
+// 自带标题叠出两个；iOS 27 上它与网格标题位置重合、被网格盖住，实际
+// 只露自带标题。去留按大标题与网格的实际重叠判定，不按版本号写死。
+static UIView *LGFindLargeTitleView(UIView *root) {
+    if ([NSStringFromClass(root.class) containsString:@"LargeTitle"]) return root;
+    for (UIView *s in root.subviews) {
+        UIView *f = LGFindLargeTitleView(s);
+        if (f) return f;
+    }
+    return nil;
+}
+
+// 一个视图真正画在屏幕上：自身到窗口之间每一层都可见、透明度够。
+// iOS 27 的导航栏里大标题视图和标签都在层级里、位置也在，但整层被设
+// 成不可见——只看几何位置会误判（v35 在主设备上就这么把标题藏没了）。
+static BOOL LGViewEffectivelyVisible(UIView *v) {
+    for (UIView *p = v; p; p = p.superview) {
+        if (p.hidden || p.alpha <= 0.01) return NO;
+    }
+    return YES;
+}
+
+// 兜底扫描：窗口里（排除网格自身层级）若有一个同名、大字号、真正可见
+// 的标签完整排在网格内容上方，说明宿主自己画了一个大标题，自带标题
+// 与之重复。
+static BOOL LGDuplicateTitleAbove(UIView *root, UIView *own, NSString *text, CGFloat contentTop) {
+    if (root == own) return NO;
+    if ([root isKindOfClass:UILabel.class]) {
+        UILabel *l = (UILabel *)root;
+        if (l.font.pointSize >= 24 && [l.text isEqualToString:text] && LGViewEffectivelyVisible(l)) {
+            CGRect r = [l convertRect:l.bounds toView:nil];
+            if (r.size.height > 20 && CGRectGetMaxY(r) <= contentTop + 2) return YES;
+        }
+    }
+    for (UIView *s in root.subviews) {
+        if (LGDuplicateTitleAbove(s, own, text, contentTop)) return YES;
+    }
+    return NO;
+}
+
+// 在子树里找文本相同的标签（大标题视图内部的标题标签）
+static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
+    if ([root isKindOfClass:UILabel.class]) {
+        UILabel *l = (UILabel *)root;
+        if ([l.text isEqualToString:text]) return l;
+    }
+    for (UIView *s in root.subviews) {
+        UILabel *f = LGFindTitleLabel(s, text);
+        if (f) return f;
+    }
+    return nil;
+}
 
 @implementation LGGridViewController
 
@@ -1727,6 +1789,12 @@ static void LGNoteManualHide(void);
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightBold];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:title];
+    self.titleLabel = title;
+    self.titleHeightC = [title.heightAnchor constraintEqualToConstant:34];
+    // 长按顶部「App」标题直接回原列表（回原列表的唯一入口；长按图标的
+    // 菜单里不再有这一项）
+    title.userInteractionEnabled = YES;
+    [title addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(titleLongPressed:)]];
 
     self.searchBar = [[UISearchBar alloc] init];
     self.searchBar.placeholder = @"搜索";
@@ -1774,6 +1842,20 @@ static void LGNoteManualHide(void);
     self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.spinner];
 
+    // 底部计数条（口径同 LCGridLayout / LC 原生）：它是列表内容的页脚、
+    // 随列表滚动，排在最后一行之后——不做固定悬浮条，那样会盖住图标。
+    // 挂在 collectionView 里当子视图，位置由 layoutCounter 按内容高度摆。
+    self.counterLabel = [[UILabel alloc] init];
+    self.counterLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    self.counterLabel.textColor = UIColor.secondaryLabelColor;
+    self.counterLabel.textAlignment = NSTextAlignmentCenter;
+    self.counterLabel.backgroundColor = self.view.backgroundColor;
+    self.counterLabel.userInteractionEnabled = YES;
+    [self.collectionView addSubview:self.counterLabel];
+    UITapGestureRecognizer *counterTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(counterTapped)];
+    counterTap.numberOfTapsRequired = 3;
+    [self.counterLabel addGestureRecognizer:counterTap];
+
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     self.barTop = [bar.topAnchor constraintEqualToAnchor:self.view.topAnchor];
     [NSLayoutConstraint activateConstraints:@[
@@ -1782,6 +1864,7 @@ static void LGNoteManualHide(void);
         [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [title.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:18],
         [title.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
+        self.titleHeightC,
         [self.searchBar.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
         [self.searchBar.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
         [self.searchBar.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
@@ -1874,10 +1957,12 @@ static void LGNoteManualHide(void);
     // 顶部给 LC 自己的导航栏让位：网格嵌在导航内容层里，导航栏（顶部
     // 菜单）在外层显示，我的顶栏从导航栏下沿开始排。
     CGFloat navBottom = 0;
+    UINavigationBar *hostBar = nil;
     for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
         if ([p isKindOfClass:UINavigationController.class]) {
             UINavigationBar *nb = ((UINavigationController *)p).navigationBar;
             if (nb && !nb.hidden) {
+                hostBar = nb;
                 CGRect r = [nb convertRect:nb.bounds toView:self.view];
                 if (r.size.height > 0) navBottom = CGRectGetMaxY(r);
             }
@@ -1886,6 +1971,54 @@ static void LGNoteManualHide(void);
     }
     CGFloat wantTop = navBottom > 0 ? navBottom + 4 : self.view.safeAreaInsets.top;
     if (fabs(self.barTop.constant - wantTop) > 0.5) self.barTop.constant = wantTop;
+    // 双标题处理：只有拿到「宿主大标题真正画在屏幕上、且完整排在网格
+    // 内容上方」的可见证据才藏自带标题——证据是同名大标签（全窗口扫描，
+    // 或导航栏大标题视图内部的标题标签），且它自身到窗口的每一层都
+    // 可见。iOS 17 的大标题是真画出来的，命中；iOS 27 导航栏里虽有大
+    // 标题视图占位，但整层不可见、实际只有居中行内标题，不命中，自带
+    // 标题保留。重叠按网格内容顶边（根视图顶 + barTop）算。
+    if (hostBar) {
+        UIWindow *win = self.view.window ?: hostBar.window;
+        if (win) {
+            CGRect gv = [self.view convertRect:self.view.bounds toView:win];
+            CGFloat contentTop = gv.origin.y + self.barTop.constant;
+            NSString *titleText = self.titleLabel.text;
+            BOOL wantHide = LGDuplicateTitleAbove(win, self.view, titleText, contentTop);
+            if (!wantHide) {
+                UIView *ltv = LGFindLargeTitleView(hostBar);
+                if (!ltv) {
+                    for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
+                        if ([p isKindOfClass:UINavigationController.class]) { ltv = LGFindLargeTitleView(p.view); break; }
+                    }
+                }
+                UILabel *ll = ltv ? LGFindTitleLabel(ltv, titleText) : nil;
+                if (ll && LGViewEffectivelyVisible(ll)) {
+                    // 自带标题藏起时，顶部露的是宿主大标题：把回原列表的
+                    // 长按挂到它身上，两台设备的操作保持一致（宿主标签被
+                    // 重建时换挂新实例）
+                    if (self.hostTitleLabel != ll) {
+                        self.hostTitleLabel = ll;
+                        ll.userInteractionEnabled = YES;
+                        [ll addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(titleLongPressed:)]];
+                    }
+                    CGRect lr = [ll convertRect:ll.bounds toView:win];
+                    if (lr.size.height > 20) {
+                        CGFloat overlap = MIN(CGRectGetMaxY(lr), CGRectGetMaxY(gv)) - MAX(CGRectGetMinY(lr), contentTop);
+                        if (overlap < 0) overlap = 0;
+                        wantHide = overlap < lr.size.height * 0.5;
+                    }
+                }
+            }
+            if (wantHide != self.hideOwnTitle) {
+                self.hideOwnTitle = wantHide;
+                self.titleLabel.hidden = wantHide;
+                self.titleHeightC.constant = wantHide ? 0 : 34;
+            }
+        }
+    }
+    // 原生搜索栏被 SwiftUI 重新装回时不等监视 tick：布局周期里顺手
+    // 再压一次，同一周期生效（见「原列表搜索栏抑制」一节）
+    if (self.view.window && !self.view.hidden) LGEnforceOriginalSearchHidden(YES);
     // 底栏避让：网格填满标签页托管视图、会伸到半透明底栏之下，自动安全区
     // 只给了主屏幕指示条那截，最后一行会被底栏压住滚不出来。把差额补进
     // 列表底部内边距，使内容总底部留白等于底栏高度。
@@ -1896,13 +2029,16 @@ static void LGNoteManualHide(void);
             break;
         }
     }
-    CGFloat need = tabBarHeight - self.collectionView.safeAreaInsets.bottom;
-    if (need < 0) need = 0;
+    // 列表底部留白 = 底栏高度 + 计数条 28pt：计数条是内容页脚、摆在
+    // 内容末尾之后，这 28pt 留白就是它的位置，滚到最底时它停在底栏上方
+    CGFloat need = tabBarHeight + 28 - self.collectionView.safeAreaInsets.bottom;
+    if (need < 28) need = 28;
     if (fabs(self.collectionView.contentInset.bottom - need) > 0.5) {
         UIEdgeInsets insets = self.collectionView.contentInset;
         insets.bottom = need;
         self.collectionView.contentInset = insets;
     }
+    [self layoutCounter];
 }
 
 - (void)reloadApps {
@@ -1978,17 +2114,70 @@ static void LGNoteManualHide(void);
 
 - (void)applyFilter {
     NSString *q = self.searchBar.text;
-    if (!q.length) self.shown = self.apps;
-    else {
-        NSMutableArray *out = [NSMutableArray array];
-        for (NSDictionary *app in self.apps) {
-            if ([app[@"title"] localizedCaseInsensitiveContainsString:q] ||
-                [app[@"bundle"] localizedCaseInsensitiveContainsString:q])
-                [out addObject:app];
-        }
-        self.shown = out;
+    NSMutableArray *vis = [NSMutableArray array];
+    NSMutableArray *hid = [NSMutableArray array];
+    for (NSDictionary *app in self.apps) {
+        if (q.length && ![app[@"title"] localizedCaseInsensitiveContainsString:q] &&
+            ![app[@"bundle"] localizedCaseInsensitiveContainsString:q]) continue;
+        // 隐藏应用：未解锁不显示；解锁后沉到列表末尾（口径同原生）
+        if ([app[@"hidden"] boolValue]) { if (self.hiddenUnlocked) [hid addObject:app]; }
+        else [vis addObject:app];
     }
+    [vis addObjectsFromArray:hid];
+    self.shown = vis;
     [self.collectionView reloadData];
+    [self.collectionView layoutIfNeeded];
+    [self layoutCounter];
+    [self updateCounter];
+}
+
+// 计数条摆位：列表内容末尾之后、底部留白区内，随内容一起滚动
+- (void)layoutCounter {
+    if (!self.counterLabel) return;
+    self.counterLabel.frame = CGRectMake(0, self.collectionView.contentSize.height,
+                                         self.collectionView.bounds.size.width, 28);
+}
+
+// 底部计数条文案：优先用 LC 主包自己的本地化串（键 lc.appList.appCounter），
+// 没有就用同义的默认格式；N 是当前显示个数（搜索时即命中个数）
+- (void)updateCounter {
+    NSBundle *main = LGClassCall(NSUserDefaults.class, @"lcMainBundle");
+    NSString *fmt = [main isKindOfClass:NSBundle.class]
+        ? [main localizedStringForKey:@"lc.appList.appCounter" value:@"共 %lld 个 App" table:nil] : nil;
+    if (!fmt.length || [fmt isEqualToString:@"lc.appList.appCounter"]) fmt = @"共 %lld 个 App";
+    self.counterLabel.text = [NSString stringWithFormat:fmt, (long long)self.shown.count];
+}
+
+// 计数条连点 3 次：面容/密码认证后显示隐藏应用。解锁状态只存内存，
+// LC 进程重启即复位、自动重新上锁（不落盘，口径同原生与 LCGridLayout）
+- (void)counterTapped {
+    if (self.hiddenUnlocked) return;
+    LAContext *ctx = [[LAContext alloc] init];
+    NSError *err = nil;
+    if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err]) {
+        if (err.code == LAErrorPasscodeNotSet) { [self unlockHiddenApps]; return; }
+        [self unlockAlertWithTitle:@"无法解锁隐藏应用" message:@"此设备没有可用的面容 ID 或密码。"];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:@"解锁隐藏应用" reply:^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (success) { [weakSelf unlockHiddenApps]; return; }
+            if (error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel) return;
+            [weakSelf unlockAlertWithTitle:@"解锁失败" message:error.localizedDescription ?: @""];
+        });
+    }];
+}
+
+- (void)unlockHiddenApps {
+    self.hiddenUnlocked = YES;
+    [self applyFilter];
+}
+
+- (void)unlockAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)closeTapped {
@@ -2000,6 +2189,11 @@ static void LGNoteManualHide(void);
     } else {
         [self dismissViewControllerAnimated:YES completion:nil];
     }
+}
+
+// 长按顶部「App」标题回原列表，与原先菜单里「回原列表管理」同一动作
+- (void)titleLongPressed:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) [self closeTapped];
 }
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText { [self applyFilter]; }
@@ -2079,8 +2273,8 @@ static void LGNoteManualHide(void);
 
 // 长按菜单的复刻版：原列表横幅还没被 SwiftUI 实现出来（懒加载）时借不到
 // 它本人的菜单，就按 LCAppBannerViewController.makeContextMenu 的构成
-// 自己拼一个常用子集；设置/卸载/App Clip 需要 LC 的模型与委托，不复刻，
-// 用「回原列表管理」兜底。
+// 自己拼一个常用子集；设置/卸载/App Clip 需要 LC 的模型与委托，不复刻
+// （回原列表的入口是长按顶部「App」标题，见 titleLongPressed:）。
 - (UIMenu *)fallbackMenuForApp:(NSDictionary *)app {
     NSMutableArray<UIMenuElement *> *section = [NSMutableArray array];
     BOOL builtin = LGFlag(app[@"builtin"]);
@@ -2131,19 +2325,27 @@ static void LGNoteManualHide(void);
         [section addObject:[UIMenu menuWithTitle:@"添加到主屏幕" image:[UIImage systemImageNamed:@"plus.app"]
                                       identifier:nil options:0 children:@[copyLink, saveIcon]]];
     }
+    // 卸载：借用菜单里这项由网格接管（见 LGUninstallApp），复刻菜单同样
+    // 直接挂接管版。隐藏应用在原列表里没有横幅、借不到菜单，全靠复刻
+    // 菜单，此前缺这一项导致隐藏应用在网格里没法卸载。
+    if (!builtin && !shared) {
+        UIAction *uninstall = [UIAction actionWithTitle:@"卸载" image:[UIImage systemImageNamed:@"trash"] identifier:nil
+                                                handler:^(__kindof UIAction *action) { LGUninstallApp(app, weakSelf); }];
+        uninstall.attributes = UIMenuElementAttributesDestructive;
+        [section addObject:uninstall];
+    }
     UIMenu *sectionMenu = [UIMenu menuWithTitle:builtin ? @"" : [app[@"folder"] lastPathComponent]
                                           image:nil identifier:nil options:UIMenuOptionsDisplayInline children:section];
-    UIAction *manage = [UIAction actionWithTitle:@"回原列表管理" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil
-                                        handler:^(__kindof UIAction *action) { [weakSelf closeTapped]; }];
-    return [UIMenu menuWithTitle:@"" children:@[sectionMenu, manage]];
+    return [UIMenu menuWithTitle:@"" children:@[sectionMenu]];
 }
 
 - (UIContextMenuConfiguration *)collectionView:(UICollectionView *)collectionView contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point {
     NSDictionary *app = self.shown[indexPath.item];
     UIContextMenuConfiguration *borrowed = LGBorrowedMenuConfiguration(app);
     if (borrowed) {
-        // LC 原装菜单里没有回原列表的入口，把「回原列表管理」追加到它
-        // 末尾（LC 的菜单项原样装进一个 inline 组保持平铺，动作仍是原装的）
+        // LC 原装菜单原样用（菜单项装进一个 inline 组保持平铺，动作仍是
+        // 原装的；卸载项由 LGTransformMenuElements 接管补第二道弹窗）。
+        // 回原列表不再往菜单里加项，入口是长按顶部「App」标题。
         id provider = nil;
         @try { provider = [borrowed valueForKey:@"actionProvider"]; } @catch (NSException *e) { }
         if (!provider) return borrowed;
@@ -2151,12 +2353,10 @@ static void LGNoteManualHide(void);
         return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
             actionProvider:^UIMenu * _Nullable(NSArray<UIMenuElement *> * _Nonnull suggestedActions) {
                 UIMenu *lcMenu = ((UIMenu *(^)(NSArray *))provider)(suggestedActions ?: @[]);
-                UIAction *manage = [UIAction actionWithTitle:@"回原列表管理" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil
-                                                    handler:^(__kindof UIAction *action) { [weakSelf closeTapped]; }];
-                if (![lcMenu isKindOfClass:UIMenu.class]) return [UIMenu menuWithTitle:@"" children:@[manage]];
+                if (![lcMenu isKindOfClass:UIMenu.class]) return [UIMenu menuWithTitle:@"" children:@[]];
                 UIMenu *inlineLC = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                                  options:UIMenuOptionsDisplayInline children:LGTransformMenuElements(lcMenu.children, app, weakSelf)];
-                return [UIMenu menuWithTitle:@"" children:@[inlineLC, manage]];
+                return [UIMenu menuWithTitle:@"" children:@[inlineLC]];
             }];
     }
     __weak typeof(self) weakSelf = self;
@@ -2618,8 +2818,43 @@ static void LGReshowGrid(NSSet *now) {
 // 把原搜索栏重新装上，实测出现双搜索栏）。网格显示期间把原搜索控制器
 // 从 navigationItem 上摘掉暂存，网格让路/切回原列表时原样装回；切标签
 // 回来被 SwiftUI 重装的，监视 tick 会在 0.35 秒内再次摘掉。
+// iOS 17 上光摘控制器不够：界面重现（启动、从后台切回）时 SwiftUI 先
+// 把搜索栏装回来，摘除要等下一轮 tick，中间闪出双搜索栏（录屏实证，
+// 约 0.3 秒）。故再加视图层兜底：网格所在导航栏里出现的可见搜索栏
+// 视图直接藏起，网格布局周期与 tick 都会执行，藏的栏记下来、让路时
+// 一并恢复。
 static __weak UIViewController *LGSearchOwner = nil;
 static UISearchController *LGStashedSearch = nil;
+static NSPointerArray *LGHiddenSearchBars = nil;
+
+static void LGCollectSearchBars(UIView *root, NSMutableArray *out) {
+    if ([root isKindOfClass:UISearchBar.class] && root != (UIView *)LGGrid.searchBar
+        && ![root isDescendantOfView:LGGrid.view]) [out addObject:root];
+    for (UIView *s in root.subviews) LGCollectSearchBars(s, out);
+}
+
+static void LGHideNativeSearchBars(void) {
+    UINavigationBar *nb = nil;
+    for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController) {
+        if ([p isKindOfClass:UINavigationController.class]) { nb = ((UINavigationController *)p).navigationBar; break; }
+    }
+    if (!nb) return;
+    NSMutableArray *bars = [NSMutableArray array];
+    LGCollectSearchBars(nb, bars);
+    if (!LGHiddenSearchBars) LGHiddenSearchBars = [NSPointerArray weakObjectsPointerArray];
+    for (UISearchBar *bar in bars) {
+        if (bar.hidden) continue;
+        bar.hidden = YES;
+        BOOL known = NO;
+        for (UIView *v in LGHiddenSearchBars.allObjects) if (v == bar) { known = YES; break; }
+        if (!known) [LGHiddenSearchBars addPointer:(__bridge void *)bar];
+    }
+}
+
+static void LGRestoreNativeSearchBars(void) {
+    for (UIView *v in LGHiddenSearchBars.allObjects) if (v) v.hidden = NO;
+    LGHiddenSearchBars = nil;
+}
 
 static void LGCollectSearchOwner(UIViewController *vc, UIViewController **owner) {
     if (!vc || *owner || vc == (UIViewController *)LGGrid) return;
@@ -2648,7 +2883,9 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden) {
             if (!LGStashedSearch) { LGStashedSearch = sc; LGSearchOwner = owner; }
             owner.navigationItem.searchController = nil;
         }
+        LGHideNativeSearchBars();
     } else {
+        LGRestoreNativeSearchBars();
         if (LGStashedSearch && LGSearchOwner && !LGSearchOwner.navigationItem.searchController)
             LGSearchOwner.navigationItem.searchController = LGStashedSearch;
         LGStashedSearch = nil;
