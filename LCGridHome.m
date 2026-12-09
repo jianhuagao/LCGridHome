@@ -1717,6 +1717,7 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden);
 @property (nonatomic, strong) NSArray<NSDictionary *> *shown;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) NSLayoutConstraint *barTop;
+@property (nonatomic, strong) UIView *bar;
 @property (nonatomic, strong) UIView *updateBanner;
 @property (nonatomic, strong) UILabel *updateBannerLabel;
 @property (nonatomic, strong) NSLayoutConstraint *updateBannerHeight;
@@ -1793,7 +1794,10 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
 
     UIView *bar = [[UIView alloc] init];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:bar];
+    self.bar = bar;
+    // v60：标题 + 搜索栏不再是固定顶栏，改做 collectionView 的区段头，
+    // 随列表上滑一起移走（与 LC 原列表行为一致）。bar 不挂到 self.view
+    // 上，只在 header 出队时放进区段头里。
 
     UILabel *title = [[UILabel alloc] init];
     title.text = @"App";
@@ -1842,6 +1846,7 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     self.collectionView.alwaysBounceVertical = YES;
     self.collectionView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [self.collectionView registerClass:LGGridCell.class forCellWithReuseIdentifier:LGCellID];
+    [self.collectionView registerClass:[UICollectionReusableView class] forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"LGGridHeader"];
     self.collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.collectionView];
 
@@ -1868,11 +1873,11 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     [self.counterLabel addGestureRecognizer:counterTap];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    self.barTop = [bar.topAnchor constraintEqualToAnchor:self.view.topAnchor];
+    // v60：barTop 现在是 updateBanner（固定顶栏）的顶边距——bar 已改做
+    // 区段头，不再固定在 self.view 上，横幅直接从导航栏下沿开始排。
+    self.barTop = [self.updateBanner.topAnchor constraintEqualToAnchor:self.view.topAnchor];
     [NSLayoutConstraint activateConstraints:@[
         self.barTop,
-        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [title.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:18],
         [title.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
         self.titleHeightC,
@@ -1880,7 +1885,6 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         [self.searchBar.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
         [self.searchBar.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
         [self.searchBar.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
-        [self.updateBanner.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
         [self.updateBanner.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.updateBanner.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         self.updateBannerHeight,
@@ -1992,7 +1996,8 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         UIWindow *win = self.view.window ?: hostBar.window;
         if (win) {
             CGRect gv = [self.view convertRect:self.view.bounds toView:win];
-            CGFloat contentTop = gv.origin.y + self.barTop.constant;
+            // v60：标题已改做区段头，内容顶边 = 顶栏偏移 + 更新横幅高
+            CGFloat contentTop = gv.origin.y + self.barTop.constant + self.updateBannerHeight.constant;
             NSString *titleText = self.titleLabel.text;
             BOOL wantHide = LGDuplicateTitleAbove(win, self.view, titleText, contentTop);
             if (!wantHide) {
@@ -2024,6 +2029,8 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
                 self.hideOwnTitle = wantHide;
                 self.titleLabel.hidden = wantHide;
                 self.titleHeightC.constant = wantHide ? 0 : 34;
+                // v60：标题显隐会改区段头高度，刷新布局让头跟着变
+                [self.collectionView.collectionViewLayout invalidateLayout];
             }
         }
     }
@@ -2222,6 +2229,31 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     searchBar.text = @"";
     [self applyFilter];
     [searchBar resignFirstResponder];
+}
+
+// v60：标题 + 搜索栏做区段头，随列表滚动（不固定在顶部）。FlowLayout
+// 的区段头默认不吸顶，上滑时跟着内容一起移走。
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
+    UICollectionReusableView *header = [collectionView dequeueReusableSupplementaryViewOfKind:kind withReuseIdentifier:@"LGGridHeader" forIndexPath:indexPath];
+    if (self.bar.superview != header) {
+        [self.bar removeFromSuperview];
+        header.backgroundColor = UIColor.clearColor;
+        [header addSubview:self.bar];
+        self.bar.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [self.bar.topAnchor constraintEqualToAnchor:header.topAnchor],
+            [self.bar.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+            [self.bar.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        ]];
+    }
+    return header;
+}
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout referenceSizeForHeaderInSection:(NSInteger)section {
+    CGFloat w = collectionView.bounds.size.width;
+    CGSize fit = [self.bar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
+                             withHorizontalFittingPriority:UILayoutPriorityRequired
+                               verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    return CGSizeMake(w, ceil(fit.height));
 }
 
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return self.shown.count; }
