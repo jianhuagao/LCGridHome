@@ -32,6 +32,15 @@
 // 点横幅进列表，点「更新」发 LC 自己的 InstallAppNotification 走它
 // 的安装流程（与在「源」页点安装等价）。
 //
+// v42 起把「源」标签页也接管成 SideStore 的界面：源列表是彩色大卡片
+// （源图标 + 名称 + 上次更新 + App 数徽标，颜色取源的 tintColor），
+// 详情页有源信息卡、资讯（news）横幅、精选应用（featuredApps）与
+// 全部应用的彩色大卡片（副标题 + 截图条），带搜索；安装按钮按已装
+// 版本分 免费/更新/已安装 三态，点按仍走 InstallAppNotification。
+// 源的增删直接改 LCAltStoreSourceURLs（与 LC 源页视图模型同一口径），
+// 抓取结果缓存在 Caches/LCGridHomeSourceCache，首次可用 LC 自己的
+// AltStoreSourceCache 同名缓存播种。
+//
 // 宿主识别、App 扫描与可启动判定参照 dompling/LC-SS-widget-export
 // （AGPL-3.0）中 LCOrbitGuestService / LCOrbitHost 的公开接口事实重写：
 //   - NSUserDefaults 的 LC 分类类方法：lcUserDefaults / lcMainBundle /
@@ -45,7 +54,9 @@
 // 纯 Objective-C + 运行时调用，无 Logos 依赖，theos 或 Xcode 均可编译。
 
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <CommonCrypto/CommonCrypto.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -2390,6 +2401,8 @@ static void LGPrewarm(void) {
 
 static NSString *const LGPrefAutoShow = @"LCGridHomeAutoShow";
 static BOOL LGDidAutoPresent = NO;
+static NSTimeInterval LGGridDiagBase = 0;
+static BOOL LGGridDiagShown = NO;
 static UIButton *LGFloatButton = nil;
 static BOOL LGFloatIntent = NO;
 static LGGridViewController *LGGrid = nil;
@@ -2751,6 +2764,39 @@ static BOOL LGHasNewHostingVC(NSSet *now) {
     return NO;
 }
 
+// v45：让路只认「真的被推进 App 页导航栈的新页」（设置页这类）。
+// iOS 27 的 SwiftUI 会在根层级重建/新增托管控制器（标签层级），它们
+// 不是栈里的新页、且永远不会离场——旧逻辑据此让路后网格再也回不来，
+// 表现为「网格不立即生效、要点悬浮按钮」（lian 2026-12-09 实测）。
+// 判定：沿 vc 的父链上溯，碰到导航栈成员（且不是网格父级本人）才算
+// 推进来的页；只碰到网格父级/导航控制器本身则不算。
+static BOOL LGIsPushedHostingVC(UIViewController *vc) {
+    UINavigationController *nav = nil;
+    for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController) {
+        if ([p isKindOfClass:UINavigationController.class]) { nav = (UINavigationController *)p; break; }
+    }
+    if (!nav) return YES; // 没有导航层时保持旧行为
+    NSSet *stackSet = [NSSet setWithArray:nav.viewControllers];
+    for (UIViewController *p = vc; p; p = p.parentViewController) {
+        if (p == (UIViewController *)nav) return NO;
+        if (p != LGGrid.parentViewController && [stackSet containsObject:p]) return YES;
+    }
+    return NO;
+}
+
+static BOOL LGHasPushedHostingVC(NSSet *now, NSArray **pushedOut) {
+    if (!LGSubtreeSnapshot) return NO;
+    NSMutableArray *pushed = [NSMutableArray array];
+    for (NSValue *v in now) {
+        if ([LGSubtreeSnapshot containsObject:v]) continue;
+        UIViewController *vc = (__bridge UIViewController *)v.pointerValue;
+        if (![NSStringFromClass(vc.class) containsString:@"Hosting"]) continue;
+        if (LGIsPushedHostingVC(vc)) [pushed addObject:vc];
+    }
+    if (pushedOut) *pushedOut = pushed;
+    return pushed.count > 0;
+}
+
 // LC 主窗口：根子树里带 UITabBarController 的那个窗口
 static UIWindow *LGHostWindow(void) {
     UIWindow *fallback = nil;
@@ -2918,7 +2964,11 @@ static NSString *LGAppsFingerprint(void) {
     return fp;
 }
 
+static void LGSourceTick(void);
+static void LGFixSourceNavBar(void);
+static UIViewController *LGTopViewController(void);
 static void LGWatchTick(void) {
+    if (LGIsHostUI()) LGSourceTick();
     if (!LGGrid || !LGGrid.parentViewController || !LGIsHostUI()) return;
 
     // 网格显示时摘掉原列表的搜索栏、网格藏起时装回（详见抑制一节）
@@ -2980,18 +3030,15 @@ static void LGWatchTick(void) {
     LGCollectSubtree(watchRoot, now);
     // 启动 App 时 LC 是整屏接管（present 或换根控制器），天生盖住一切，
     // 不在子层级里新增 Hosting 控制器——不会触发让路，网格不会闪退。
-    BOOL lcUI = LGHasNewHostingVC(now);
+    NSArray *pushedHosting = nil;
+    BOOL lcUI = LGHasPushedHostingVC(now, &pushedHosting);
     if (!LGGrid.view.hidden) {
         if (lcUI) {
             LGAutoHidden = YES;
             LGClearStreak = 0;
             LGYieldVCs = [NSPointerArray weakObjectsPointerArray];
-            for (NSValue *v in now) {
-                if ([LGSubtreeSnapshot containsObject:v]) continue;
-                UIViewController *vc = (__bridge UIViewController *)v.pointerValue;
-                if ([NSStringFromClass(vc.class) containsString:@"Hosting"])
-                    [LGYieldVCs addPointer:(__bridge void *)vc];
-            }
+            for (UIViewController *vc in pushedHosting)
+                [LGYieldVCs addPointer:(__bridge void *)vc];
             LGGrid.view.hidden = YES;
             LGSetFloatButtonVisible(YES);
         } else {
@@ -3004,6 +3051,30 @@ static void LGWatchTick(void) {
             LGClearStreak = 0;
         } else if (++LGClearStreak >= 2) {
             LGReshowGrid(now);
+        }
+    }
+    // v47 一次性诊断：自动显示明明开着、启动 6 秒后网格仍被监视器藏着
+    // 时弹一次，把现场（父级/导航/让路原因）打出来，截图回传一次定因
+    if (!LGGridDiagShown && LGDidAutoPresent && LGGrid.view.hidden && LGAutoHidden
+        && LGGridDiagBase > 0 && nowT - LGGridDiagBase > 6) {
+        LGGridDiagShown = YES;
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        BOOL autoShow = [d objectForKey:LGPrefAutoShow] ? [d boolForKey:LGPrefAutoShow] : YES;
+        if (autoShow) {
+            NSMutableString *ys = [NSMutableString string];
+            if (LGYieldVCs) for (NSUInteger i = 0; i < LGYieldVCs.count; i++) {
+                UIViewController *vc = (UIViewController *)[LGYieldVCs pointerAtIndex:i];
+                if (vc) [ys appendFormat:@"%@ ", NSStringFromClass(vc.class)];
+            }
+            UINavigationController *nav = nil;
+            for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
+                if ([p isKindOfClass:UINavigationController.class]) { nav = (UINavigationController *)p; break; }
+            UIViewController *top = LGTopViewController();
+            if (top) LGShowAlert(top, @"LCGridHome 网格诊断",
+                [NSString stringWithFormat:@"自动显示：开\n网格：被监视器藏起\n父级：%@\n导航：%@\n让路原因：%@\n请截图发我。",
+                 NSStringFromClass(LGGrid.parentViewController.class),
+                 nav ? NSStringFromClass(nav.class) : @"未找到",
+                 ys.length ? ys : @"（无）"]);
         }
     }
 }
@@ -3053,7 +3124,7 @@ static void LGInstallFloatButton(void) {
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:LGPresenter.shared action:@selector(buttonPan:)];
     [btn addGestureRecognizer:pan];
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:LGPresenter.shared action:@selector(buttonLongPress:)];
-    lp.minimumPressDuration = 0.6;
+    lp.minimumPressDuration = 1.0; // 0.6 太容易在拖动按钮时误触，导致自动显示被关掉
     [btn addGestureRecognizer:lp];
     [window addSubview:btn];
     btn.hidden = !LGFloatIntent;
@@ -3068,7 +3139,11 @@ static void LGInstallFloatButton(void) {
     dispatch_once(&once, ^{ p = [LGPresenter new]; });
     return p;
 }
-- (void)buttonTapped { LGShowGrid(); }
+- (void)buttonTapped {
+    // 点按钮就是想要网格：顺手把自动显示开回来，此后启动不再要点按钮
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:LGPrefAutoShow];
+    LGShowGrid();
+}
 - (void)buttonPan:(UIPanGestureRecognizer *)gesture {
     UIView *v = gesture.view;
     if (!v) return;
@@ -3094,6 +3169,2217 @@ static void LGInstallFloatButton(void) {
 }
 @end
 
+#pragma mark - SideStore 风格源界面（v42）
+
+// 把 LC 的「源」标签页换成 SideStore 的源界面：源列表是彩色大卡片
+// （图标 + 名称 + 上次更新 + App 数徽标），点进详情有源信息卡、资讯
+// 横幅、精选应用与全部应用的彩色大卡片（图标/名称/作者/副标题/截图），
+// 安装走 LC 自己的 InstallAppNotification，与在 LC 原源页点安装等价。
+// 数据口径与 LC 自己的 AltStoreSourceLoader 对齐（versions 首个有效
+// 条目、否则 App 级旧式字段、相对地址按源地址解析），另多解析 LC 不
+// 用的 news 与 featuredApps。源增删直接改宿主偏好 LCAltStoreSourceURLs
+// （LC 的源页视图模型增删源也是写这个键），LC 重启后读到的仍是同一份。
+
+static UIColor *LGHexColor(NSString *hex) {
+    if (!hex.length) return nil;
+    NSString *s = [[hex stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                   stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    if (s.length == 3) {
+        NSMutableString *e = [NSMutableString string];
+        for (NSUInteger i = 0; i < 3; i++) { [e appendString:[s substringWithRange:NSMakeRange(i, 1)]]; [e appendString:[s substringWithRange:NSMakeRange(i, 1)]]; }
+        s = e;
+    }
+    if (s.length == 6) s = [s stringByAppendingString:@"FF"];
+    if (s.length != 8) return nil;
+    unsigned int v = 0;
+    if (![[NSScanner scannerWithString:s] scanHexInt:&v]) return nil;
+    return [UIColor colorWithRed:((v >> 24) & 0xFF) / 255.0 green:((v >> 16) & 0xFF) / 255.0
+                            blue:((v >> 8) & 0xFF) / 255.0 alpha:(v & 0xFF) / 255.0];
+}
+
+static UIColor *LGMixColor(UIColor *c, UIColor *other, CGFloat frac) {
+    CGFloat r1, g1, b1, a1, r2, g2, b2, a2;
+    if (![c getRed:&r1 green:&g1 blue:&b1 alpha:&a1]) return c;
+    if (![other getRed:&r2 green:&g2 blue:&b2 alpha:&a2]) return c;
+    return [UIColor colorWithRed:r1 + (r2 - r1) * frac green:g1 + (g2 - g1) * frac
+                            blue:b1 + (b2 - b1) * frac alpha:a1];
+}
+
+static CGFloat LGColorLuminance(UIColor *c) {
+    CGFloat r, g, b, a;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return 0.5;
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+// 按钮/徽标用的饱和色：太浅的 tint 压暗一点，保证白字可读
+static UIColor *LGSaturatedColor(UIColor *c) {
+    if (!c) return UIColor.systemBlueColor;
+    CGFloat lum = LGColorLuminance(c);
+    if (lum > 0.72) return LGMixColor(c, UIColor.blackColor, 0.35);
+    if (lum > 0.6) return LGMixColor(c, UIColor.blackColor, 0.18);
+    return c;
+}
+
+static NSURL *LGResolveURL(NSString *s, NSURL *base) {
+    if (!s.length) return nil;
+    NSURL *u = [NSURL URLWithString:s];
+    if (u.scheme) return u;
+    return [NSURL URLWithString:s relativeToURL:base].absoluteURL;
+}
+
+static NSDate *LGParseSourceDate(NSString *s) {
+    if (!s.length) return nil;
+    static NSISO8601DateFormatter *iso;
+    static NSDateFormatter *shortFmt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        iso = [NSISO8601DateFormatter new];
+        shortFmt = [NSDateFormatter new];
+        shortFmt.dateFormat = @"yyyy-MM-dd";
+    });
+    return [iso dateFromString:s] ?: [shortFmt dateFromString:s];
+}
+
+// —— 源数据解析（模型用 NSDictionary）——
+// app: name/bundle/developer/subtitle/desc/iconURL/tint(hex)/screenshots[]
+//      /version/downloadURL/date/news/size/beta
+// source: name/identifier/subtitle/desc/iconURL/headerURL/tint/website
+//         /featured[bid]/news[{title,caption,date,imageURL,tint,appID,url}]
+//         /apps[app]
+static NSDictionary *LGParseFullSource(NSData *data, NSURL *baseURL) {
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![root isKindOfClass:NSDictionary.class]) return nil;
+    NSString *name = LGString(root[@"name"]);
+    if (!name.length) return nil;
+    NSString *srcTint = LGString(root[@"tintColor"]);
+    NSMutableArray *apps = [NSMutableArray array];
+    NSArray *rawApps = [root[@"apps"] isKindOfClass:NSArray.class] ? root[@"apps"] : @[];
+    for (id entry in rawApps) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString *an = LGString(entry[@"name"]);
+        NSString *bid = LGString(entry[@"bundleIdentifier"]);
+        if (!an.length || !bid.length) continue;
+        NSString *ver = nil, *dl = nil, *date = nil, *news = nil;
+        NSNumber *size = nil;
+        NSArray *versions = [entry[@"versions"] isKindOfClass:NSArray.class] ? entry[@"versions"] : @[];
+        for (id ve in versions) {
+            if (![ve isKindOfClass:NSDictionary.class]) continue;
+            NSString *vv = LGString(ve[@"version"]);
+            NSString *dd = LGString(ve[@"downloadURL"]);
+            if (vv.length && dd.length) {
+                ver = vv; dl = dd; date = LGString(ve[@"date"]);
+                news = LGString(ve[@"localizedDescription"]);
+                if ([ve[@"size"] respondsToSelector:@selector(doubleValue)]) size = ve[@"size"];
+                break;
+            }
+        }
+        if (!ver) {
+            NSString *vv = LGString(entry[@"version"]);
+            NSString *dd = LGString(entry[@"downloadURL"]);
+            if (vv.length && dd.length) {
+                ver = vv; dl = dd; date = LGString(entry[@"versionDate"]);
+                news = LGString(entry[@"versionDescription"]) ?: LGString(entry[@"localizedDescription"]);
+            }
+        }
+        NSURL *dlURL = LGResolveURL(dl, baseURL);
+        if (!dlURL) continue;
+        NSMutableArray *shots = [NSMutableArray array];
+        // v56：截图有两种键——新版 `screenshots`（优先，SideStore 同款：
+        // 纯 URL 数组，或 {iphone:[...], ipad:[...]} 对象，元素还可能是
+        // {imageURL: ...} 对象），旧版 `screenshotURLs`（纯 URL 数组）。
+        // AltGallery 126 个 App 全走 `screenshots`，之前只读旧键，
+        // 应用详情页与应用卡的截图整段都没了。
+        id rawS = entry[@"screenshots"];
+        NSArray *shotURLs = nil;
+        if ([rawS isKindOfClass:NSArray.class]) {
+            shotURLs = rawS;
+        } else if ([rawS isKindOfClass:NSDictionary.class]) {
+            NSMutableArray *m = [NSMutableArray array];
+            for (NSString *key in @[@"iphone", @"ipad"]) {
+                NSArray *arr = rawS[key];
+                if ([arr isKindOfClass:NSArray.class]) [m addObjectsFromArray:arr];
+            }
+            shotURLs = m;
+        }
+        if (!shotURLs.count && [entry[@"screenshotURLs"] isKindOfClass:NSArray.class]) shotURLs = entry[@"screenshotURLs"];
+        for (id sh in shotURLs) {
+            NSString *s = [sh isKindOfClass:NSString.class] ? sh : LGString(sh[@"imageURL"]);
+            NSURL *u = LGResolveURL(s, baseURL);
+            if (u) [shots addObject:u.absoluteString];
+        }
+        [apps addObject:@{
+            @"name": an, @"bundle": bid,
+            @"developer": LGString(entry[@"developerName"]) ?: @"",
+            @"subtitle": LGString(entry[@"subtitle"]) ?: @"",
+            @"desc": LGString(entry[@"localizedDescription"]) ?: LGString(entry[@"versionDescription"]) ?: @"",
+            @"iconURL": LGResolveURL(LGString(entry[@"iconURL"]), baseURL).absoluteString ?: @"",
+            @"tint": LGString(entry[@"tintColor"]) ?: srcTint ?: @"",
+            @"screenshots": shots,
+            @"version": ver, @"downloadURL": dlURL.absoluteString,
+            @"date": date ?: @"", @"news": news ?: @"",
+            @"size": size ?: @0, @"beta": @([entry[@"beta"] respondsToSelector:@selector(boolValue)] && [entry[@"beta"] boolValue]),
+        }];
+    }
+    NSMutableArray *newsList = [NSMutableArray array];
+    NSArray *rawNews = [root[@"news"] isKindOfClass:NSArray.class] ? root[@"news"] : @[];
+    for (id n in rawNews) {
+        if (![n isKindOfClass:NSDictionary.class]) continue;
+        NSString *t = LGString(n[@"title"]);
+        if (!t.length) continue;
+        [newsList addObject:@{
+            @"title": t, @"caption": LGString(n[@"caption"]) ?: @"",
+            @"date": LGString(n[@"date"]) ?: @"",
+            @"imageURL": LGResolveURL(LGString(n[@"imageURL"]), baseURL).absoluteString ?: @"",
+            @"tint": LGString(n[@"tintColor"]) ?: srcTint ?: @"",
+            @"appID": LGString(n[@"appID"]) ?: @"",
+            @"url": LGResolveURL(LGString(n[@"url"]), baseURL).absoluteString ?: @"",
+        }];
+    }
+    NSMutableArray *featured = [NSMutableArray array];
+    NSArray *rawFeat = [root[@"featuredApps"] isKindOfClass:NSArray.class] ? root[@"featuredApps"] : @[];
+    for (id f in rawFeat) if ([f isKindOfClass:NSString.class]) [featured addObject:f];
+    return @{
+        @"name": name, @"identifier": LGString(root[@"identifier"]) ?: @"",
+        @"subtitle": LGString(root[@"subtitle"]) ?: @"",
+        @"desc": LGString(root[@"description"]) ?: @"",
+        @"iconURL": LGResolveURL(LGString(root[@"iconURL"]), baseURL).absoluteString ?: @"",
+        @"headerURL": LGResolveURL(LGString(root[@"headerURL"]), baseURL).absoluteString ?: @"",
+        @"tint": srcTint ?: @"", @"website": LGResolveURL(LGString(root[@"website"]), baseURL).absoluteString ?: @"",
+        @"featured": featured, @"news": newsList, @"apps": apps,
+    };
+}
+
+// —— 源缓存：自己的目录存抓取结果（mtime 即上次更新时间）；没有时用
+// LC 自己的 AltStoreSourceCache 同名文件（SHA256(源地址) .json）播种 ——
+static NSString *LGSourceCacheDir(BOOL create) {
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!caches.length) return nil;
+    NSString *dir = [caches stringByAppendingPathComponent:@"LCGridHomeSourceCache"];
+    if (create) [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *LGSourceCacheName(NSURL *url) {
+    NSData *d = [url.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return [hex stringByAppendingString:@".json"];
+}
+
+static NSData *LGReadSourceCache(NSURL *url, NSDate **mtimeOut) {
+    NSString *name = LGSourceCacheName(url);
+    NSString *mine = [LGSourceCacheDir(NO) stringByAppendingPathComponent:name];
+    NSData *data = [NSData dataWithContentsOfFile:mine];
+    NSString *used = data ? mine : nil;
+    if (!data) {
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *lc = [[caches stringByAppendingPathComponent:@"AltStoreSourceCache"] stringByAppendingPathComponent:name];
+        data = [NSData dataWithContentsOfFile:lc];
+        used = data ? lc : nil;
+    }
+    if (data && mtimeOut && used)
+        *mtimeOut = [NSFileManager.defaultManager attributesOfItemAtPath:used error:nil][NSFileModificationDate];
+    return data;
+}
+
+static void LGWriteSourceCache(NSURL *url, NSData *data) {
+    NSString *dir = LGSourceCacheDir(YES);
+    if (!dir || !data) return;
+    [data writeToFile:[dir stringByAppendingPathComponent:LGSourceCacheName(url)] atomically:YES];
+}
+
+static void LGDeleteSourceCache(NSURL *url) {
+    NSString *name = LGSourceCacheName(url);
+    NSString *mine = [LGSourceCacheDir(NO) stringByAppendingPathComponent:name];
+    if (mine) [NSFileManager.defaultManager removeItemAtPath:mine error:nil];
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *lc = [[caches stringByAppendingPathComponent:@"AltStoreSourceCache"] stringByAppendingPathComponent:name];
+    if (lc) [NSFileManager.defaultManager removeItemAtPath:lc error:nil];
+}
+
+// —— 源存储：item = {url(NSURL), source(dict|NSNull), error(str), loading, fetchedAt} ——
+static NSMutableArray<NSMutableDictionary *> *LGSrcItems = nil;
+static BOOL LGSrcLoaded = NO;
+static NSString *LGSrcDefaultsFingerprint = nil;
+
+static NSString *LGSourceURLsFingerprint(void) {
+    NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"LCAltStoreSourceURLs"];
+    NSMutableArray *parts = [NSMutableArray array];
+    if ([a isKindOfClass:NSArray.class]) for (id u in a) if ([u isKindOfClass:NSString.class]) [parts addObject:u];
+    return [parts componentsJoinedByString:@"\n"];
+}
+
+static void LGSrcEnsureLoaded(void) {
+    if (LGSrcLoaded) return;
+    LGSrcLoaded = YES;
+    if (!LGSrcItems) LGSrcItems = [NSMutableArray array];
+    [LGSrcItems removeAllObjects];
+    NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"LCAltStoreSourceURLs"];
+    if ([a isKindOfClass:NSArray.class]) {
+        for (id u in a) {
+            if (![u isKindOfClass:NSString.class]) continue;
+            NSURL *url = [NSURL URLWithString:u];
+            if (!url) continue;
+            NSMutableDictionary *item = [@{ @"url": url, @"source": NSNull.null, @"error": @"",
+                                           @"loading": @NO, @"fetchedAt": @0 } mutableCopy];
+            NSDate *mtime = nil;
+            NSData *cached = LGReadSourceCache(url, &mtime);
+            if (cached) {
+                NSDictionary *src = LGParseFullSource(cached, url);
+                if (src) {
+                    item[@"source"] = src;
+                    item[@"fetchedAt"] = @(mtime.timeIntervalSince1970);
+                }
+            }
+            [LGSrcItems addObject:item];
+        }
+    }
+    LGSrcDefaultsFingerprint = LGSourceURLsFingerprint();
+}
+
+// URL 列表与偏好不一致时重建（LC 自己的源页增删、或本界面增删后）
+static BOOL LGSrcSyncWithDefaults(void) {
+    NSString *fp = LGSourceURLsFingerprint();
+    if (LGSrcLoaded && [fp isEqualToString:LGSrcDefaultsFingerprint ?: @""]) return NO;
+    LGSrcLoaded = NO;
+    LGSrcEnsureLoaded();
+    return YES;
+}
+
+static void LGSrcPersistURLs(void) {
+    NSMutableArray *urls = [NSMutableArray array];
+    for (NSDictionary *item in LGSrcItems) [urls addObject:((NSURL *)item[@"url"]).absoluteString];
+    [[NSUserDefaults standardUserDefaults] setObject:urls forKey:@"LCAltStoreSourceURLs"];
+    LGSrcDefaultsFingerprint = LGSourceURLsFingerprint();
+}
+
+static NSURL *LGNormalizeSourceURL(NSString *raw) {
+    NSString *t = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!t.length) return nil;
+    if ([t hasPrefix:@"/"]) return [NSURL fileURLWithPath:t];
+    NSURL *u = [NSURL URLWithString:t];
+    if (u.scheme.length) return u;
+    return [NSURL URLWithString:[@"https://" stringByAppendingString:t]];
+}
+
+static void (^LGSrcChangedHook)(void) = nil;
+
+static void LGSrcFetchItem(NSMutableDictionary *item, BOOL force) {
+    NSURL *url = item[@"url"];
+    if ([item[@"loading"] boolValue]) return;
+    NSTimeInterval last = [item[@"fetchedAt"] doubleValue];
+    if (!force && last > 0 && NSDate.timeIntervalSinceReferenceDate - last < 120
+        && item[@"source"] != NSNull.null) return;
+    item[@"loading"] = @YES;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                item[@"loading"] = @NO;
+                NSHTTPURLResponse *h = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
+                NSDictionary *src = nil;
+                if (data.length && (!h || (h.statusCode >= 200 && h.statusCode < 300)))
+                    src = LGParseFullSource(data, url);
+                if (src) {
+                    LGWriteSourceCache(url, data);
+                    item[@"source"] = src;
+                    item[@"error"] = @"";
+                    item[@"fetchedAt"] = @(NSDate.timeIntervalSinceReferenceDate);
+                } else if (item[@"source"] == NSNull.null) {
+                    item[@"error"] = h ? [NSString stringWithFormat:@"HTTP %ld", (long)h.statusCode]
+                                       : (err.localizedDescription ?: @"加载失败");
+                }
+                [[NSNotificationCenter defaultCenter] postNotificationName:@"LGGridHomeSourceChanged" object:nil];
+                if (LGSrcChangedHook) LGSrcChangedHook();
+            });
+        }];
+    [task resume];
+}
+
+static void LGSrcFetchAll(BOOL force) {
+    LGSrcEnsureLoaded();
+    for (NSMutableDictionary *item in LGSrcItems) LGSrcFetchItem(item, force);
+}
+
+// 已装版本表（bundle -> 版本），供安装按钮区分 免费/更新/已安装
+static NSDictionary<NSString *, NSString *> *LGInstalledVersions(void) {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (NSDictionary *app in LGScanApps()) {
+        NSString *bid = LGString(app[@"bundle"]);
+        if (bid.length) map[bid] = LGString(app[@"version"]) ?: @"";
+    }
+    return map;
+}
+
+static void LGRefreshInstallButtons(void);
+// v58：安装进行中的集合（bundle → 开始时间戳）。点「免费/更新」后按钮
+// 变「下载中」+ 转圈；装好（已装版本出现）或 10 分钟超时后由源 tick
+// 刷新回正常态。真实百分比拿不到——LC 的下载进度在 SwiftUI 的
+// DownloadHelper / installProgressPercentage 里，插件够不到；
+// 要看精确百分比可切到 App 标签页，LC 导航栏自带进度条。
+static NSMutableDictionary<NSString *, NSNumber *> *LGInstallingApps(void) {
+    static NSMutableDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+static BOOL LGIsInstalling(NSString *bundle) {
+    return bundle.length && LGInstallingApps()[bundle] != nil;
+}
+
+// 与 LC 源页点安装完全相同的一步；装好后指纹变化会让网格自动重扫，
+// 本界面的按钮状态在 viewWillAppear 时按最新已装版本刷新。
+static void LGInstallSourceApp(NSDictionary *app) {
+    NSURL *url = [NSURL URLWithString:LGString(app[@"downloadURL"])];
+    if (!url) return;
+    NSString *bid = LGString(app[@"bundle"]);
+    if (bid.length) LGInstallingApps()[bid] = @([[NSDate date] timeIntervalSince1970]);
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification" object:@{ @"url": url }];
+    // 点下去这一页立刻刷成「下载中」，不用等 0.1 秒 tick
+    LGRefreshInstallButtons();
+}
+
+// —— 远程图片加载（图标/截图/资讯图共用，内存缓存 + 回调时校验地址）——
+static NSCache<NSString *, UIImage *> *LGWebImageCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 300; });
+    return cache;
+}
+
+static void LGLoadWebImage(NSString *urlString, void (^done)(UIImage *img)) {
+    if (!urlString.length) { if (done) done(nil); return; }
+    UIImage *hit = [LGWebImageCache() objectForKey:urlString];
+    if (hit) { if (done) done(hit); return; }
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) { if (done) done(nil); return; }
+    [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        UIImage *img = data.length ? [UIImage imageWithData:data] : nil;
+        if (img) [LGWebImageCache() setObject:img forKey:urlString];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(img); });
+    }] resume];
+}
+
+static NSString *LGUpdatedText(NSDictionary *item) {
+    NSTimeInterval t = [item[@"fetchedAt"] doubleValue];
+    if (t <= 0) return @"尚未更新";
+    NSDate *d = [NSDate dateWithTimeIntervalSince1970:t];
+    NSCalendar *cal = NSCalendar.currentCalendar;
+    NSDateFormatter *fmt = [NSDateFormatter new];
+    if ([cal isDateInToday:d]) return @"今天";
+    if ([cal isDateInYesterday:d]) return @"昨天";
+    fmt.dateFormat = @"yyyy/MM/dd";
+    return [fmt stringFromDate:d];
+}
+
+static UIColor *LGSrcPaletteColor(NSUInteger idx, BOOL dark) {
+    static NSArray<NSString *> *hexes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ hexes = @[@"#0A84FF", @"#BF5AF2", @"#FF375F", @"#5E5CE6", @"#30B0C7", @"#FF9F0A", @"#34C759"]; });
+    UIColor *c = LGHexColor(hexes[idx % hexes.count]);
+    return dark ? LGMixColor(c, UIColor.blackColor, 0.16) : c;
+}
+
+// —— 源列表 ——
+@interface LGSourceListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIRefreshControl *refreshControl;
+@property (nonatomic, assign) CGFloat listHeaderTop;
+- (void)refreshOnShow;
+- (void)rebuildListHeader;
+@end
+
+@interface LGSourceCardCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) CAGradientLayer *gradient;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UILabel *countBadge;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, copy) NSString *iconURLString;
+- (void)configureWithItem:(NSDictionary *)item index:(NSUInteger)idx;
+@end
+
+@implementation LGSourceCardCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _card = [[UIView alloc] init];
+    _card.layer.cornerRadius = 24;
+    _card.layer.masksToBounds = YES;
+    [self.contentView addSubview:_card];
+    _gradient = [CAGradientLayer layer];
+    _gradient.startPoint = CGPointMake(0, 0);
+    _gradient.endPoint = CGPointMake(1, 1);
+    [_card.layer insertSublayer:_gradient atIndex:0];
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.layer.cornerRadius = 27;
+    _iconView.layer.masksToBounds = YES;
+    _iconView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
+    [_card addSubview:_iconView];
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    _nameLabel.textColor = UIColor.whiteColor;
+    _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_card addSubview:_nameLabel];
+    _subLabel = [[UILabel alloc] init];
+    _subLabel.font = [UIFont systemFontOfSize:13];
+    _subLabel.textColor = [UIColor colorWithWhite:1 alpha:0.82];
+    [_card addSubview:_subLabel];
+    _countBadge = [[UILabel alloc] init];
+    _countBadge.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    _countBadge.textColor = UIColor.whiteColor;
+    _countBadge.textAlignment = NSTextAlignmentCenter;
+    _countBadge.backgroundColor = [UIColor colorWithWhite:1 alpha:0.28];
+    _countBadge.layer.cornerRadius = 19;
+    _countBadge.layer.masksToBounds = YES;
+    [_card addSubview:_countBadge];
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    _spinner.color = UIColor.whiteColor;
+    _spinner.hidesWhenStopped = YES;
+    [_card addSubview:_spinner];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    self.card.frame = CGRectMake(16, 6, w - 32, 92);
+    self.gradient.frame = self.card.bounds;
+    self.iconView.frame = CGRectMake(16, 19, 54, 54);
+    self.countBadge.frame = CGRectMake(w - 32 - 16 - 38, 27, 38, 38);
+    self.spinner.frame = self.countBadge.frame;
+    CGFloat tx = 84, tw = w - 32 - tx - 54;
+    self.nameLabel.frame = CGRectMake(tx, 24, tw, 22);
+    self.subLabel.frame = CGRectMake(tx, 50, tw, 18);
+}
+- (void)configureWithItem:(NSDictionary *)item index:(NSUInteger)idx {
+    NSDictionary *src = [item[@"source"] isKindOfClass:NSDictionary.class] ? item[@"source"] : nil;
+    UIColor *base = LGHexColor(LGString(src[@"tint"])) ?: LGSrcPaletteColor(idx, NO);
+    UIColor *c1 = LGMixColor(base, UIColor.whiteColor, 0.14);
+    UIColor *c2 = LGMixColor(base, UIColor.blackColor, 0.14);
+    self.gradient.colors = @[(id)c1.CGColor, (id)c2.CGColor];
+    self.nameLabel.text = src ? LGString(src[@"name"]) : (((NSURL *)item[@"url"]).host ?: ((NSURL *)item[@"url"]).absoluteString);
+    NSString *err = LGString(item[@"error"]);
+    if (src) {
+        self.subLabel.text = [NSString stringWithFormat:@"上次更新：%@", LGUpdatedText(item)];
+        self.countBadge.hidden = NO;
+        self.countBadge.text = [NSString stringWithFormat:@"%lu", (unsigned long)[src[@"apps"] count]];
+    } else if (err.length) {
+        self.subLabel.text = @"加载失败，点按重试";
+        self.countBadge.hidden = YES;
+    } else {
+        self.subLabel.text = @"加载中…";
+        self.countBadge.hidden = YES;
+    }
+    if ([item[@"loading"] boolValue]) [self.spinner startAnimating]; else [self.spinner stopAnimating];
+    NSString *iconURL = LGString(src[@"iconURL"]);
+    if (!iconURL.length) {
+        NSArray *apps = [src[@"apps"] isKindOfClass:NSArray.class] ? src[@"apps"] : @[];
+        for (NSDictionary *a in apps) if (LGString(a[@"iconURL"]).length) { iconURL = LGString(a[@"iconURL"]); break; }
+    }
+    self.iconURLString = iconURL;
+    self.iconView.image = nil;
+    if (iconURL.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(iconURL, ^(UIImage *img) {
+            if ([ws.iconURLString isEqualToString:iconURL]) ws.iconView.image = img;
+        });
+    }
+}
+@end
+
+@class LGSourceDetailViewController;
+static LGSourceListViewController *LGSrcList = nil;
+
+@implementation LGSourceListViewController
+- (CGFloat)listHeaderTopValue {
+    // v48：顶部留白不只信 safeAreaInsets——覆盖层是手动挂上去的，
+    // 这台上它读出来是 0（v47 的 header 因此没留白、标题仍在状态栏后）。
+    // 退路：窗口场景的状态栏高度；再不行按灵动岛机型兜底 54。
+    CGFloat top = self.view.safeAreaInsets.top;
+    if (top < 20) {
+        UIWindow *w = self.view.window ?: LGKeyWindow();
+        top = w.windowScene.statusBarManager.statusBarFrame.size.height;
+    }
+    if (top < 20) top = 54;
+    return top;
+}
+- (void)syncListHeader {
+    CGFloat top = [self listHeaderTopValue];
+    if (fabs(top - self.listHeaderTop) > 0.5) [self rebuildListHeader];
+}
+- (void)rebuildListHeader {
+    // v47：大标题的顶部留白直接做进 header 里（安全区高度 + 64），
+    // 不再靠 tableView.contentInset 去顶——覆盖层从窗口顶部起，
+    // contentInset + 自动调整两套算法叠加后标题会被顶到状态栏后面。
+    CGFloat top = [self listHeaderTopValue];
+    self.listHeaderTop = top;
+    CGFloat w = self.view.bounds.size.width ?: UIScreen.mainScreen.bounds.size.width;
+    // v49：按 LCSourceGrid 视频——「+」在左上角，大标题「软件源」在它下面
+    // v52：按视频实测对齐——参考里标题在 125pt、首张卡片在 173pt，
+    // 标题再往下放 22（top+72），header 相应加高到 top+118
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, top + 118)];
+    UIButton *add = [UIButton buttonWithType:UIButtonTypeSystem];
+    add.frame = CGRectMake(16, top + 6, 36, 36);
+    add.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    add.layer.cornerRadius = 18;
+    add.tintColor = UIColor.labelColor;
+    [add setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
+    [add addTarget:self action:@selector(addTapped) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:add];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, top + 72, 260, 40)];
+    title.text = @"软件源";
+    title.font = [UIFont systemFontOfSize:32 weight:UIFontWeightBold];
+    [header addSubview:title];
+    self.tableView.tableHeaderView = header;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.listHeaderTop = -1;
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.tableView.rowHeight = 104;
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 16, 0);
+    [self.tableView registerClass:LGSourceCardCell.class forCellReuseIdentifier:@"card"];
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(pullRefresh) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = self.refreshControl;
+    [self.view addSubview:self.tableView];
+    [self syncListHeader];
+    __weak typeof(self) ws = self;
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"LGGridHomeSourceChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        [ws.tableView reloadData];
+        if (ws.refreshControl.isRefreshing) [ws.refreshControl endRefreshing];
+    }];
+    LGSrcSyncWithDefaults();
+    [self refreshEmptyState];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 覆盖层自己的导航控制器：列表页藏导航栏（用内容里的大标题），
+    // 详情页再由它自己打开
+    [self.navigationController setNavigationBarHidden:YES animated:NO];
+    [self refreshOnShow];
+}
+- (void)refreshOnShow {
+    [self syncListHeader];
+    if (LGSrcSyncWithDefaults()) [self.tableView reloadData];
+    [self refreshEmptyState];
+    LGSrcFetchAll(NO);
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self syncListHeader];
+}
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self syncListHeader];
+}
+- (void)refreshEmptyState {
+    if (LGSrcItems.count) { self.tableView.backgroundView = nil; return; }
+    UILabel *l = [[UILabel alloc] init];
+    l.text = @"还没有添加源\n点右上角 + 添加，或用 LC 原源页的添加入口";
+    l.numberOfLines = 0;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.font = [UIFont systemFontOfSize:15];
+    l.textColor = UIColor.secondaryLabelColor;
+    self.tableView.backgroundView = l;
+}
+- (void)pullRefresh { LGSrcFetchAll(YES); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (self.refreshControl.isRefreshing) [self.refreshControl endRefreshing]; }); }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return (NSInteger)LGSrcItems.count; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LGSourceCardCell *cell = [tableView dequeueReusableCellWithIdentifier:@"card" forIndexPath:indexPath];
+    [cell configureWithItem:LGSrcItems[indexPath.row] index:(NSUInteger)indexPath.row];
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSMutableDictionary *item = LGSrcItems[indexPath.row];
+    if (item[@"source"] == NSNull.null) { LGSrcFetchItem(item, YES); return; }
+    Class detailCls = NSClassFromString(@"LGSourceDetailViewController");
+    UIViewController *detail = [[detailCls alloc] init];
+    [detail setValue:item forKey:@"item"];
+    [self.navigationController pushViewController:detail animated:YES];
+    // 详情页要导航栏（返回 + 移除），push 时就定死，不只靠 viewWillAppear
+    [self.navigationController setNavigationBarHidden:NO animated:NO];
+}
+- (void)addTapped {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"添加源" message:@"输入源地址（AltStore/SideStore 格式的 JSON）" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"https://example.com/source.json";
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSURL *url = LGNormalizeSourceURL(ac.textFields.firstObject.text ?: @"");
+        if (!url) return;
+        for (NSDictionary *it in LGSrcItems) if ([((NSURL *)it[@"url"]).absoluteString isEqualToString:url.absoluteString]) return;
+        NSMutableDictionary *item = [@{ @"url": url, @"source": NSNull.null, @"error": @"",
+                                       @"loading": @NO, @"fetchedAt": @0 } mutableCopy];
+        [LGSrcItems addObject:item];
+        LGSrcPersistURLs();
+        [self refreshEmptyState];
+        [self.tableView reloadData];
+        LGSrcFetchItem(item, YES);
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+// 长按卡片：刷新 / 移除
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point {
+    NSMutableDictionary *item = LGSrcItems[indexPath.row];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+        UIAction *refresh = [UIAction actionWithTitle:@"刷新" image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:nil handler:^(UIAction *a) { LGSrcFetchItem(item, YES); }];
+        UIAction *remove = [UIAction actionWithTitle:@"移除源" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *a) { [self confirmRemoveItem:item]; }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+        return [UIMenu menuWithTitle:@"" children:@[refresh, remove]];
+    }];
+}
+- (void)confirmRemoveItem:(NSMutableDictionary *)item {
+    NSDictionary *src = [item[@"source"] isKindOfClass:NSDictionary.class] ? item[@"source"] : nil;
+    NSString *name = LGString(src[@"name"]) ?: ((NSURL *)item[@"url"]).host ?: @"该源";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"移除源" message:[NSString stringWithFormat:@"确定要移除「%@」吗？", name] preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"移除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        LGDeleteSourceCache(item[@"url"]);
+        [LGSrcItems removeObject:item];
+        LGSrcPersistURLs();
+        [self refreshEmptyState];
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+@end
+
+// —— 源详情 ——
+// 安装按钮三态：未装「免费」、有新版「更新」、已装且最新「已安装」
+static NSString *LGInstallButtonTitle(NSDictionary *app, NSDictionary<NSString *, NSString *> *installed, BOOL *enabledOut) {
+    // v58：正在装的先显示「下载中」（禁用），装好后 tick 刷新回已安装
+    if (LGIsInstalling(LGString(app[@"bundle"]))) { if (enabledOut) *enabledOut = NO; return @"下载中"; }
+    NSString *inst = installed[LGString(app[@"bundle"])];
+    if (!inst) { if (enabledOut) *enabledOut = YES; return @"免费"; }
+    if (inst.length && LGCompareVersion(LGString(app[@"version"]), inst) == NSOrderedDescending) { if (enabledOut) *enabledOut = YES; return @"更新"; }
+    if (enabledOut) *enabledOut = NO;
+    return @"已安装";
+}
+
+// v58：安装进行中的按钮加转圈（SideStore 的 PillButton 安装时也是转圈）。
+// cell 拷 LGMakeInstallButton 的属性时拷不过去子视图，配好按钮后各处
+// 单独调一次；LGMakeInstallButton 里调一次只够应用详情页导航栏按钮用。
+static void LGApplyInstallBusyState(UIButton *b, BOOL busy) {
+    UIView *sp = [b viewWithTag:9876];
+    if (busy) {
+        if (!sp) {
+            UIActivityIndicatorView *a = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            a.tag = 9876;
+            a.color = UIColor.whiteColor;
+            a.frame = CGRectMake(5, 9, 12, 12);
+            [a startAnimating];
+            [b addSubview:a];
+        }
+        b.titleEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 0);
+    } else {
+        [sp removeFromSuperview];
+        b.titleEdgeInsets = UIEdgeInsetsZero;
+    }
+}
+
+static UIButton *LGMakeInstallButton(NSDictionary *app, NSDictionary *installed) {
+    BOOL enabled = NO;
+    NSString *title = LGInstallButtonTitle(app, installed, &enabled);
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    b.layer.cornerRadius = 15;
+    b.backgroundColor = enabled ? LGSaturatedColor(LGHexColor(LGString(app[@"tint"]))) : UIColor.systemGray3Color;
+    b.enabled = enabled;
+    b.frame = CGRectMake(0, 0, 68, 30);
+    LGApplyInstallBusyState(b, LGIsInstalling(LGString(app[@"bundle"])));
+    return b;
+}
+
+@interface LGFeaturedAppCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *devLabel;
+@property (nonatomic, strong) UIButton *installButton;
+@property (nonatomic, copy) NSString *iconURLString;
+@property (nonatomic, copy) void (^onInstall)(void);
+- (void)configureWithApp:(NSDictionary *)app installed:(NSDictionary *)installed;
+@end
+
+@implementation LGFeaturedAppCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _card = [[UIView alloc] init];
+    _card.layer.cornerRadius = 20;
+    [self.contentView addSubview:_card];
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.layer.cornerRadius = 12;
+    _iconView.layer.masksToBounds = YES;
+    _iconView.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    [_card addSubview:_iconView];
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_card addSubview:_nameLabel];
+    _devLabel = [[UILabel alloc] init];
+    _devLabel.font = [UIFont systemFontOfSize:13];
+    _devLabel.textColor = UIColor.secondaryLabelColor;
+    _devLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_card addSubview:_devLabel];
+    _installButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_installButton addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_card addSubview:_installButton];
+    return self;
+}
+- (void)installTapped { if (self.onInstall) self.onInstall(); }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    self.card.frame = CGRectMake(16, 5, w - 32, 76);
+    self.iconView.frame = CGRectMake(12, 12, 52, 52);
+    self.installButton.frame = CGRectMake(w - 32 - 12 - 68, 23, 68, 30);
+    CGFloat tx = 76, tw = w - 32 - tx - 88;
+    self.nameLabel.frame = CGRectMake(tx, 16, tw, 20);
+    self.devLabel.frame = CGRectMake(tx, 40, tw, 17);
+}
+- (void)configureWithApp:(NSDictionary *)app installed:(NSDictionary *)installed {
+    UIColor *tint = LGHexColor(LGString(app[@"tint"])) ?: UIColor.systemBlueColor;
+    self.card.backgroundColor = [tint colorWithAlphaComponent:0.14];
+    self.nameLabel.text = LGString(app[@"name"]);
+    self.devLabel.text = LGString(app[@"developer"]);
+    UIButton *nb = LGMakeInstallButton(app, installed);
+    self.installButton.backgroundColor = nb.backgroundColor;
+    self.installButton.enabled = nb.enabled;
+    [self.installButton setTitle:[nb titleForState:UIControlStateNormal] forState:UIControlStateNormal];
+    [self.installButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.installButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    self.installButton.layer.cornerRadius = 15;
+    LGApplyInstallBusyState(self.installButton, LGIsInstalling(LGString(app[@"bundle"])));
+    NSString *iconURL = LGString(app[@"iconURL"]);
+    self.iconURLString = iconURL;
+    self.iconView.image = nil;
+    if (iconURL.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(iconURL, ^(UIImage *img) { if ([ws.iconURLString isEqualToString:iconURL]) ws.iconView.image = img; });
+    }
+}
+@end
+
+@interface LGBrowseAppCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *devLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UIButton *installButton;
+@property (nonatomic, strong) UIScrollView *shotsScroll;
+@property (nonatomic, copy) NSString *iconURLString;
+@property (nonatomic, copy) NSString *shotsKey;
+@property (nonatomic, copy) void (^onInstall)(void);
+- (void)configureWithApp:(NSDictionary *)app installed:(NSDictionary *)installed;
++ (CGFloat)heightForApp:(NSDictionary *)app width:(CGFloat)width;
+@end
+
+@implementation LGBrowseAppCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _card = [[UIView alloc] init];
+    _card.layer.cornerRadius = 26;
+    [self.contentView addSubview:_card];
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.layer.cornerRadius = 14;
+    _iconView.layer.masksToBounds = YES;
+    _iconView.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    [_card addSubview:_iconView];
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_card addSubview:_nameLabel];
+    _devLabel = [[UILabel alloc] init];
+    _devLabel.font = [UIFont systemFontOfSize:13];
+    _devLabel.textColor = UIColor.secondaryLabelColor;
+    _devLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_card addSubview:_devLabel];
+    _subLabel = [[UILabel alloc] init];
+    _subLabel.font = [UIFont systemFontOfSize:14];
+    _subLabel.numberOfLines = 2;
+    [_card addSubview:_subLabel];
+    _installButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_installButton addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_card addSubview:_installButton];
+    _shotsScroll = [[UIScrollView alloc] init];
+    _shotsScroll.showsHorizontalScrollIndicator = NO;
+    _shotsScroll.clipsToBounds = NO;
+    [_card addSubview:_shotsScroll];
+    return self;
+}
+- (void)installTapped { if (self.onInstall) self.onInstall(); }
++ (CGFloat)heightForApp:(NSDictionary *)app width:(CGFloat)width {
+    CGFloat h = 16 + 60;
+    NSString *sub = LGString(app[@"subtitle"]).length ? LGString(app[@"subtitle"]) : LGString(app[@"desc"]);
+    if (sub.length) h += 8 + 20;
+    NSArray *shots = [app[@"screenshots"] isKindOfClass:NSArray.class] ? app[@"screenshots"] : @[];
+    if (shots.count) h += 12 + 190;
+    return h + 16 + 10;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat h = self.contentView.bounds.size.height;
+    self.card.frame = CGRectMake(16, 5, w - 32, h - 10);
+    self.iconView.frame = CGRectMake(16, 16, 60, 60);
+    self.installButton.frame = CGRectMake(w - 32 - 16 - 68, 31, 68, 30);
+    CGFloat tx = 88, tw = w - 32 - tx - 84;
+    self.nameLabel.frame = CGRectMake(tx, 24, tw, 20);
+    self.devLabel.frame = CGRectMake(tx, 47, tw, 17);
+    CGFloat y = 84;
+    if (!self.subLabel.hidden) { self.subLabel.frame = CGRectMake(16, y, w - 64, 20); y += 28; }
+    if (!self.shotsScroll.hidden) {
+        self.shotsScroll.frame = CGRectMake(16, y + 4, w - 32 - 16, 190);
+        CGFloat x = 0;
+        for (UIView *v in self.shotsScroll.subviews) {
+            v.frame = CGRectMake(x, 0, 107, 190);
+            x += 107 + 8;
+        }
+        self.shotsScroll.contentSize = CGSizeMake(MAX(0, x - 8), 190);
+    }
+}
+- (void)configureWithApp:(NSDictionary *)app installed:(NSDictionary *)installed {
+    UIColor *tint = LGHexColor(LGString(app[@"tint"])) ?: UIColor.systemBlueColor;
+    self.card.backgroundColor = [tint colorWithAlphaComponent:0.15];
+    self.nameLabel.text = LGString(app[@"name"]);
+    self.devLabel.text = LGString(app[@"developer"]);
+    NSString *sub = LGString(app[@"subtitle"]).length ? LGString(app[@"subtitle"]) : LGString(app[@"desc"]);
+    self.subLabel.hidden = !sub.length;
+    self.subLabel.text = sub;
+    self.subLabel.textColor = LGSaturatedColor(tint);
+    UIButton *nb = LGMakeInstallButton(app, installed);
+    self.installButton.backgroundColor = nb.backgroundColor;
+    self.installButton.enabled = nb.enabled;
+    [self.installButton setTitle:[nb titleForState:UIControlStateNormal] forState:UIControlStateNormal];
+    [self.installButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.installButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    self.installButton.layer.cornerRadius = 15;
+    LGApplyInstallBusyState(self.installButton, LGIsInstalling(LGString(app[@"bundle"])));
+    NSString *iconURL = LGString(app[@"iconURL"]);
+    self.iconURLString = iconURL;
+    self.iconView.image = nil;
+    if (iconURL.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(iconURL, ^(UIImage *img) { if ([ws.iconURLString isEqualToString:iconURL]) ws.iconView.image = img; });
+    }
+    NSArray *shots = [app[@"screenshots"] isKindOfClass:NSArray.class] ? app[@"screenshots"] : @[];
+    self.shotsScroll.hidden = !shots.count;
+    NSString *key = [shots componentsJoinedByString:@"|"];
+    if (![key isEqualToString:self.shotsKey ?: @""]) {
+        self.shotsKey = key;
+        for (UIView *v in self.shotsScroll.subviews.copy) [v removeFromSuperview];
+        NSUInteger n = MIN(shots.count, (NSUInteger)6);
+        for (NSUInteger i = 0; i < n; i++) {
+            UIImageView *iv = [[UIImageView alloc] init];
+            iv.contentMode = UIViewContentModeScaleAspectFill;
+            iv.layer.cornerRadius = 12;
+            iv.layer.masksToBounds = YES;
+            iv.backgroundColor = UIColor.secondarySystemBackgroundColor;
+            [self.shotsScroll addSubview:iv];
+            NSString *su = shots[i];
+            LGLoadWebImage(su, ^(UIImage *img) { iv.image = img; });
+        }
+    }
+    [self setNeedsLayout];
+}
+@end
+
+@interface LGNewsCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIImageView *bgView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *captionLabel;
+@property (nonatomic, assign) BOOL hasImage;
++ (CGFloat)heightForNews:(NSDictionary *)news width:(CGFloat)width;
+- (void)configureWithNews:(NSDictionary *)news;
+@end
+
+@implementation LGNewsCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _card = [[UIView alloc] init];
+    _card.layer.cornerRadius = 20;
+    _card.layer.masksToBounds = YES;
+    [self.contentView addSubview:_card];
+    _bgView = [[UIImageView alloc] init];
+    _bgView.contentMode = UIViewContentModeScaleAspectFill;
+    _bgView.layer.masksToBounds = YES;
+    [_card addSubview:_bgView];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    _titleLabel.textColor = UIColor.whiteColor;
+    _titleLabel.numberOfLines = 2;
+    [_card addSubview:_titleLabel];
+    _captionLabel = [[UILabel alloc] init];
+    _captionLabel.font = [UIFont systemFontOfSize:13];
+    _captionLabel.textColor = [UIColor colorWithWhite:1 alpha:0.88];
+    _captionLabel.numberOfLines = 2;
+    [_card addSubview:_captionLabel];
+    return self;
+}
++ (CGFloat)heightForNews:(NSDictionary *)news width:(CGFloat)width {
+    // 有横幅图时按 16:9 原比例展示（SideStore 资讯卡的做法），不裁字；
+    // 无图时用紧凑卡片 + 文字
+    if (LGString(news[@"imageURL"]).length) return (width - 32) * 9.0 / 16.0 + 10;
+    return 114;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat ch = self.hasImage ? (w - 32) * 9.0 / 16.0 : 104;
+    self.card.frame = CGRectMake(16, 5, w - 32, ch);
+    self.bgView.frame = self.card.bounds;
+    self.titleLabel.frame = CGRectMake(16, 14, w - 64, 44);
+    self.captionLabel.frame = CGRectMake(16, 62, w - 64, 34);
+}
+- (void)configureWithNews:(NSDictionary *)news {
+    UIColor *tint = LGSaturatedColor(LGHexColor(LGString(news[@"tint"])) ?: UIColor.systemIndigoColor);
+    self.card.backgroundColor = tint;
+    NSString *title = LGString(news[@"title"]);
+    NSDate *d = LGParseSourceDate(LGString(news[@"date"]));
+    if (d) {
+        NSDateFormatter *fmt = [NSDateFormatter new];
+        fmt.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US"];
+        fmt.dateFormat = @"dd MMM yyyy";
+        NSString *ds = [fmt stringFromDate:d];
+        // 标题里已带日期（如 "Feather 2.10.1 · 09 Dec 2026"）时不再重复追加
+        if (![title containsString:ds]) title = [NSString stringWithFormat:@"%@ · %@", title, ds];
+    }
+    self.titleLabel.text = title;
+    self.captionLabel.text = LGString(news[@"caption"]);
+    NSString *img = LGString(news[@"imageURL"]);
+    // 横幅图本身已含大字标题与角标（AltGallery 这类源的资讯图就是
+    // 这样画的），再在上面叠一层文字会双重渲染——有图时只显示图
+    self.hasImage = img.length > 0;
+    self.titleLabel.hidden = self.hasImage;
+    self.captionLabel.hidden = self.hasImage;
+    self.bgView.image = nil;
+    if (img.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(img, ^(UIImage *im) { ws.bgView.image = im; });
+    }
+}
+@end
+
+// —— v50：覆盖层里的页面 safeAreaInsets.top 读出 0（手动挂上去的层级
+// 没有系统安全区），导航栏下的内容会顶到状态栏后面、且透明处会透出
+// LC 原界面。顶部留白按「状态栏 + 导航栏实测高度」手工补。——
+static CGFloat LGOverlayTopBarHeight(UIViewController *vc) {
+    // v51：直接量导航栏在容器里的下沿——iOS 27 的导航栏比 44 高，
+    // 按 44 算永远少一截，内容还是会顶到导航栏下面。再留 8 的空隙。
+    CGFloat bottom = CGRectGetMaxY(vc.navigationController.navigationBar.frame);
+    if (bottom > 20) return bottom + 8;
+    CGFloat top = vc.view.safeAreaInsets.top;
+    if (top < 20) {
+        UIWindow *w = vc.view.window ?: LGKeyWindow();
+        top = w.windowScene.statusBarManager.statusBarFrame.size.height;
+    }
+    if (top < 20) top = 54;
+    // v53：补了 additionalSafeAreaInsets 后，安全区里已经含了
+    // 导航栏（98），别再加一次 44
+    if (top > 90) return top + 8;
+    return top + 44 + 8;
+}
+
+// —— v49：源详情页按 LCSourceGrid 参考视频重做 ——
+// 详情页：资讯轮播（自动翻页，点进全部资讯）+ 精选应用（查看全部）
+//        + 全部应用 + 关于（查看全部应用）；去掉搜索栏（视频里没有），
+//        顶部只剩导航栏（返回 + 移除）；背景用源 tint 的淡渐变。
+// 点应用行进应用详情页（截图 + 介绍 + 更新内容 + 安装按钮）。
+@class LGNewsCarouselCell;
+@class LGAboutCell;
+@class LGSourceAllNewsViewController;
+@class LGSourceAppDetailViewController;
+@class LGSourceAppListViewController;
+
+// 新页面的接口先声明在详情页之前，详情页里才能直接调它们的属性
+@interface LGNewsCarouselCell : UITableViewCell <UIScrollViewDelegate>
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, strong) UIPageControl *pager;
+@property (nonatomic, strong) NSArray *news;
+@property (nonatomic, copy) void (^onTap)(NSInteger index);
+@property (nonatomic, strong) NSTimer *timer;
+- (void)configureWithNews:(NSArray *)news onTap:(void (^)(NSInteger))onTap;
+@end
+
+@interface LGAboutCell : UITableViewCell
+@property (nonatomic, strong) UILabel *descLabel;
++ (CGFloat)heightForSource:(NSDictionary *)src width:(CGFloat)width;
+- (void)configureWithSource:(NSDictionary *)src;
+@end
+
+@interface LGSourceAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, copy) NSString *listTitle;
+@property (nonatomic, strong) NSArray *apps;
+@property (nonatomic, strong) NSDictionary *installed;
+@property (nonatomic, strong) UITableView *tableView;
+@end
+
+@interface LGSourceAppDetailViewController : UIViewController
+@property (nonatomic, strong) NSDictionary *app;
+@property (nonatomic, strong) NSDictionary *installed;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIButton *installButton;
+@property (nonatomic, assign) CGFloat lastLayoutWidth;
+@end
+
+@interface LGSourceAllNewsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) NSMutableDictionary *item;
+@property (nonatomic, strong) NSDictionary *installed;
+@property (nonatomic, assign) BOOL onlyUpdates;
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIButton *filterButton;
+@end
+
+@interface LGSourceDetailViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) NSMutableDictionary *item;
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *installed;
+@property (nonatomic, strong) CAGradientLayer *bgLayer;
+@end
+
+@implementation LGSourceDetailViewController
+- (NSDictionary *)source { return [self.item[@"source"] isKindOfClass:NSDictionary.class] ? self.item[@"source"] : nil; }
+- (NSArray *)allApps { return [self.source[@"apps"] isKindOfClass:NSArray.class] ? self.source[@"apps"] : @[]; }
+- (NSArray *)newsList { return [self.source[@"news"] isKindOfClass:NSArray.class] ? self.source[@"news"] : @[]; }
+- (NSArray *)featuredApps {
+    NSArray *ids = [self.source[@"featured"] isKindOfClass:NSArray.class] ? self.source[@"featured"] : @[];
+    if (!ids.count) {
+        // v55：跟 SideStore 的 effectiveFeaturedApps 一致——源没写
+        // featuredApps 时用全部应用当前 5 个。AltGallery 的 JSON 里
+        // 根本没有 featuredApps 字段，之前直接整个精选区都没了。
+        NSArray *all = [self allApps];
+        return [all subarrayWithRange:NSMakeRange(0, MIN(5, (NSInteger)all.count))];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *bid in ids) for (NSDictionary *a in [self allApps]) if ([LGString(a[@"bundle"]) isEqualToString:bid]) { [out addObject:a]; break; }
+    return out;
+}
+- (void)applyTopInset {
+    // v50：覆盖层安全区是 0，系统不会自动给内容留导航栏的空；
+    // 不留的话源信息卡顶部会被导航栏盖住
+    // v52：再加 48——按参考视频实测，信息卡顶在 161pt，导航栏下沿
+    // 到卡片之间留约 60 的空，不是贴着导航栏
+    CGFloat top = LGOverlayTopBarHeight(self) + 48;
+    UIEdgeInsets in = UIEdgeInsetsMake(top, 0, 0, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(self.tableView.contentInset, in)) {
+        self.tableView.contentInset = in;
+        self.tableView.scrollIndicatorInsets = in;
+    }
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LGString([self source][@"name"]) ?: ((NSURL *)self.item[@"url"]).host;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"移除" style:UIBarButtonItemStylePlain target:self action:@selector(removeTapped)];
+    self.navigationItem.rightBarButtonItem.tintColor = UIColor.systemRedColor;
+    self.installed = LGInstalledVersions();
+    // v50：详情页的 view 必须不透明，否则渐变上层透出 LC 原来的源列表
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    UIColor *tint = LGHexColor(LGString([self source][@"tint"])) ?: UIColor.systemBlueColor;
+    self.bgLayer = [CAGradientLayer layer];
+    self.bgLayer.colors = @[(id)[tint colorWithAlphaComponent:0.30].CGColor,
+                            (id)[tint colorWithAlphaComponent:0.10].CGColor,
+                            (id)UIColor.systemBackgroundColor.CGColor];
+    self.bgLayer.locations = @[@0, @0.4, @1];
+    [self.view.layer insertSublayer:self.bgLayer atIndex:0];
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.backgroundColor = UIColor.clearColor;
+    self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self applyTopInset];
+    [self.tableView registerClass:LGNewsCarouselCell.class forCellReuseIdentifier:@"carousel"];
+    [self.tableView registerClass:LGFeaturedAppCell.class forCellReuseIdentifier:@"feat"];
+    [self.tableView registerClass:LGAboutCell.class forCellReuseIdentifier:@"about"];
+    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+    [rc addTarget:self action:@selector(pullRefresh) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = rc;
+    [self.view addSubview:self.tableView];
+    [self buildHeader];
+    __weak typeof(self) ws = self;
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"LGGridHomeSourceChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        ws.title = LGString([ws source][@"name"]) ?: ws.title;
+        [ws buildHeader];
+        [ws.tableView reloadData];
+        if (ws.tableView.refreshControl.isRefreshing) [ws.tableView.refreshControl endRefreshing];
+    }];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.navigationController setNavigationBarHidden:NO animated:NO];
+    [self applyTopInset];
+    self.installed = LGInstalledVersions();
+    [self.tableView reloadData];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.bgLayer.frame = self.view.bounds;
+    self.tableView.frame = self.view.bounds;
+    [self applyTopInset];
+    LGFixSourceNavBar();
+}
+- (void)pullRefresh { LGSrcFetchItem(self.item, YES); }
+- (void)buildHeader {
+    NSDictionary *src = [self source];
+    if (!src) { self.tableView.tableHeaderView = nil; return; }
+    CGFloat w = self.view.bounds.size.width ?: UIScreen.mainScreen.bounds.size.width;
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 10)];
+    CGFloat y = 8;
+    NSString *headerURL = LGString(src[@"headerURL"]);
+    if (headerURL.length) {
+        UIImageView *hv = [[UIImageView alloc] initWithFrame:CGRectMake(16, y, w - 32, 130)];
+        hv.contentMode = UIViewContentModeScaleAspectFill;
+        hv.layer.cornerRadius = 22;
+        hv.layer.masksToBounds = YES;
+        hv.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        [header addSubview:hv];
+        LGLoadWebImage(headerURL, ^(UIImage *img) { hv.image = img; });
+        y += 130 + 12;
+    }
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, y, w - 32, 118)];
+    card.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    card.layer.cornerRadius = 22;
+    [header addSubview:card];
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(16, 16, 56, 56)];
+    icon.contentMode = UIViewContentModeScaleAspectFill;
+    icon.layer.cornerRadius = 28;
+    icon.layer.masksToBounds = YES;
+    icon.backgroundColor = UIColor.systemBackgroundColor;
+    [card addSubview:icon];
+    NSString *iconURL = LGString(src[@"iconURL"]);
+    if (iconURL.length) LGLoadWebImage(iconURL, ^(UIImage *img) { icon.image = img; });
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(84, 16, w - 32 - 84 - 12, 24)];
+    name.text = LGString(src[@"name"]);
+    name.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    name.lineBreakMode = NSLineBreakByTruncatingTail;
+    [card addSubview:name];
+    UILabel *desc = [[UILabel alloc] initWithFrame:CGRectMake(84, 42, w - 32 - 84 - 12, 34)];
+    desc.text = LGString(src[@"desc"]).length ? LGString(src[@"desc"]) : LGString(src[@"subtitle"]);
+    desc.font = [UIFont systemFontOfSize:13];
+    desc.textColor = UIColor.secondaryLabelColor;
+    desc.numberOfLines = 2;
+    [card addSubview:desc];
+    UIButton *link = [UIButton buttonWithType:UIButtonTypeSystem];
+    link.frame = CGRectMake(16, 82, w - 32 - 32, 26);
+    link.backgroundColor = UIColor.systemBackgroundColor;
+    link.layer.cornerRadius = 8;
+    link.titleLabel.font = [UIFont systemFontOfSize:12];
+    link.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    link.titleEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
+    [link setTitle:((NSURL *)self.item[@"url"]).absoluteString forState:UIControlStateNormal];
+    [link addTarget:self action:@selector(openSourceURL) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:link];
+    y += 118 + 8;
+    header.frame = CGRectMake(0, 0, w, y);
+    self.tableView.tableHeaderView = header;
+}
+- (void)openSourceURL {
+    NSURL *u = self.item[@"url"];
+    if (u) [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
+}
+- (void)removeTapped {
+    NSString *name = LGString([self source][@"name"]) ?: ((NSURL *)self.item[@"url"]).host ?: @"该源";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"移除源" message:[NSString stringWithFormat:@"确定要移除「%@」吗？", name] preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"移除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        LGDeleteSourceCache(ws.item[@"url"]);
+        [LGSrcItems removeObject:ws.item];
+        LGSrcPersistURLs();
+        [ws.navigationController popViewControllerAnimated:YES];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+- (void)pushAppDetail:(NSDictionary *)app {
+    LGSourceAppDetailViewController *d = [[LGSourceAppDetailViewController alloc] init];
+    d.app = app;
+    d.installed = self.installed;
+    [self.navigationController pushViewController:d animated:YES];
+}
+- (void)pushAppListWithTitle:(NSString *)title apps:(NSArray *)apps {
+    LGSourceAppListViewController *l = [[LGSourceAppListViewController alloc] init];
+    l.listTitle = title;
+    l.apps = apps;
+    l.installed = self.installed;
+    [self.navigationController pushViewController:l animated:YES];
+}
+// v58：区段：0 资讯轮播、1 精选、2 关于（各段按有无内容出现）——
+// 全部应用不再内联列出（126 行太长），只点「查看全部应用」才进列表页，
+// 与 SideStore 的源详情结构一致。
+- (BOOL)sectionIsNews:(NSInteger)s { return [self newsList].count && s == 0; }
+- (BOOL)sectionIsFeatured:(NSInteger)s {
+    NSInteger fs = [self newsList].count ? 1 : 0;
+    return [self featuredApps].count && s == fs;
+}
+- (BOOL)sectionIsAbout:(NSInteger)s {
+    NSInteger a = ([self newsList].count ? 1 : 0) + ([self featuredApps].count ? 1 : 0);
+    return s == a;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return ([self newsList].count ? 1 : 0) + ([self featuredApps].count ? 1 : 0) + 1;
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if ([self sectionIsNews:section]) return 1;
+    if ([self sectionIsFeatured:section]) return (NSInteger)[self featuredApps].count;
+    if ([self sectionIsAbout:section]) return 1;
+    return 0;
+}
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self sectionIsNews:indexPath.section]) return 216;
+    if ([self sectionIsFeatured:indexPath.section]) return 86;
+    if ([self sectionIsAbout:indexPath.section]) return [LGAboutCell heightForSource:[self source] width:tableView.bounds.size.width];
+    return 0;
+}
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    if ([self sectionIsNews:section]) return 0.01;
+    return 46;
+}
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    if ([self sectionIsNews:section]) return nil;
+    NSString *title = nil;
+    if ([self sectionIsFeatured:section]) title = @"精选应用";
+    else if ([self sectionIsAbout:section]) title = @"关于";
+    if (!title) return nil;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, tableView.bounds.size.width, 46)];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, tableView.bounds.size.width - 32, 30)];
+    l.text = title;
+    l.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    [v addSubview:l];
+    return v;
+}
+// v58：精选区段底部的「查看全部应用」（SideStore 同款位置），点进全部应用列表
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    if ([self sectionIsFeatured:section]) return 40;
+    return 0.01;
+}
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    if (![self sectionIsFeatured:section]) return nil;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, tableView.bounds.size.width, 40)];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:@"查看全部应用" forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15];
+    [b sizeToFit];
+    b.frame = CGRectMake(tableView.bounds.size.width - 16 - b.bounds.size.width, 8, b.bounds.size.width, 24);
+    [b addTarget:self action:@selector(showAllApps) forControlEvents:UIControlEventTouchUpInside];
+    [v addSubview:b];
+    return v;
+}
+- (void)showAllApps { [self pushAppListWithTitle:@"全部应用" apps:[self allApps]]; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    __weak typeof(self) ws = self;
+    if ([self sectionIsNews:indexPath.section]) {
+        LGNewsCarouselCell *cell = [tableView dequeueReusableCellWithIdentifier:@"carousel" forIndexPath:indexPath];
+        [cell configureWithNews:[self newsList] onTap:^(NSInteger idx) {
+            LGSourceAllNewsViewController *all = [[LGSourceAllNewsViewController alloc] init];
+            all.item = ws.item;
+            all.installed = ws.installed;
+            [ws.navigationController pushViewController:all animated:YES];
+        }];
+        return cell;
+    }
+    if ([self sectionIsFeatured:indexPath.section]) {
+        LGFeaturedAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"feat" forIndexPath:indexPath];
+        NSDictionary *app = [self featuredApps][indexPath.row];
+        [cell configureWithApp:app installed:self.installed];
+        cell.onInstall = ^{ LGInstallSourceApp(app); };
+        return cell;
+    }
+    if ([self sectionIsAbout:indexPath.section]) {
+        LGAboutCell *cell = [tableView dequeueReusableCellWithIdentifier:@"about" forIndexPath:indexPath];
+        [cell configureWithSource:[self source]];
+        return cell;
+    }
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"upd"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"upd"];
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self sectionIsFeatured:indexPath.section]) { [self pushAppDetail:[self featuredApps][indexPath.row]]; return; }
+}
+@end
+
+
+// —— v49 新增页面：资讯轮播 cell、关于 cell、资讯 feed cell、
+// 全部资讯页、应用详情页、应用列表页 ——
+
+static NSString *LGFormatAppSize(NSNumber *n) {
+    double b = [n doubleValue];
+    if (b <= 0) return @"";
+    if (b >= 1024.0 * 1024 * 1024) return [NSString stringWithFormat:@"%.2f GB", b / 1024 / 1024 / 1024];
+    if (b >= 1024.0 * 1024) return [NSString stringWithFormat:@"%.1f MB", b / 1024 / 1024];
+    if (b >= 1024) return [NSString stringWithFormat:@"%.0f KB", b / 1024];
+    return [NSString stringWithFormat:@"%.0f B", b];
+}
+
+static NSString *LGNewsDateString(NSString *raw) {
+    NSDate *d = LGParseSourceDate(raw);
+    if (!d) return @"";
+    NSDateFormatter *fmt = [NSDateFormatter new];
+    fmt.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US"];
+    fmt.dateFormat = @"dd MMM yyyy";
+    return [fmt stringFromDate:d];
+}
+
+@implementation LGNewsCarouselCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _scroll = [[UIScrollView alloc] init];
+    _scroll.pagingEnabled = YES;
+    _scroll.showsHorizontalScrollIndicator = NO;
+    _scroll.delegate = self;
+    [self.contentView addSubview:_scroll];
+    _pager = [[UIPageControl alloc] init];
+    _pager.hidesForSinglePage = YES;
+    _pager.pageIndicatorTintColor = UIColor.systemGray3Color;
+    _pager.currentPageIndicatorTintColor = UIColor.systemGrayColor;
+    [self.contentView addSubview:_pager];
+    return self;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self.timer invalidate]; self.timer = nil;
+    self.onTap = nil;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self startTimer];
+    else { [self.timer invalidate]; self.timer = nil; }
+}
+- (void)startTimer {
+    [self.timer invalidate]; self.timer = nil;
+    if (self.news.count < 2) return;
+    __weak typeof(self) ws = self;
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer *t) { [ws advancePage]; }];
+}
+- (void)advancePage {
+    NSInteger n = (NSInteger)self.news.count;
+    if (n < 2) return;
+    CGFloat w = self.scroll.bounds.size.width;
+    if (w <= 0) return;
+    NSInteger cur = (NSInteger)llround(self.scroll.contentOffset.x / w);
+    [self.scroll setContentOffset:CGPointMake(((cur + 1) % n) * w, 0) animated:YES];
+}
+- (void)scrollViewWillBeginDragging:(UIScrollView *)sv { [self.timer invalidate]; self.timer = nil; }
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
+    self.pager.currentPage = (NSInteger)llround(sv.contentOffset.x / sv.bounds.size.width);
+    [self startTimer];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (sv.isDragging || sv.isDecelerating) self.pager.currentPage = (NSInteger)llround(sv.contentOffset.x / sv.bounds.size.width);
+}
+- (void)configureWithNews:(NSArray *)news onTap:(void (^)(NSInteger))onTap {
+    self.news = news;
+    self.onTap = onTap;
+    for (UIView *v in self.scroll.subviews.copy) [v removeFromSuperview];
+    CGFloat w = self.contentView.bounds.size.width;
+    for (NSInteger i = 0; i < (NSInteger)news.count; i++) {
+        NSDictionary *n = news[i];
+        UIColor *tint = LGSaturatedColor(LGHexColor(LGString(n[@"tint"])) ?: UIColor.systemIndigoColor);
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16 + i * w, 5, w - 32, 180)];
+        card.backgroundColor = tint;
+        card.layer.cornerRadius = 20;
+        card.layer.masksToBounds = YES;
+        card.tag = 100 + (int)i;
+        [card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(cardTapped:)]];
+        BOOL darkText = LGColorLuminance(tint) > 0.6;
+        UIColor *tc = darkText ? UIColor.labelColor : UIColor.whiteColor;
+        UIColor *cc = darkText ? UIColor.secondaryLabelColor : [UIColor colorWithWhite:1 alpha:0.85];
+        NSString *title = LGString(n[@"title"]);
+        NSString *ds = LGNewsDateString(LGString(n[@"date"]));
+        if (ds.length && ![title containsString:ds]) title = [NSString stringWithFormat:@"%@ · %@", title, ds];
+        UILabel *tl = [[UILabel alloc] initWithFrame:CGRectMake(16, 16, w - 64, 52)];
+        tl.text = title;
+        tl.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+        tl.textColor = tc;
+        tl.numberOfLines = 2;
+        [card addSubview:tl];
+        UILabel *cl = [[UILabel alloc] initWithFrame:CGRectMake(16, 72, w - 64, 40)];
+        cl.text = LGString(n[@"caption"]);
+        cl.font = [UIFont systemFontOfSize:13];
+        cl.textColor = cc;
+        cl.numberOfLines = 2;
+        [card addSubview:cl];
+        [self.scroll addSubview:card];
+    }
+    self.scroll.contentSize = CGSizeMake(w * MAX(news.count, 1), 190);
+    self.pager.numberOfPages = news.count;
+    self.pager.currentPage = 0;
+    [self setNeedsLayout];
+    [self startTimer];
+}
+- (void)cardTapped:(UITapGestureRecognizer *)g {
+    NSInteger idx = g.view.tag - 100;
+    if (self.onTap) self.onTap(idx);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    self.scroll.frame = CGRectMake(0, 0, w, 190);
+    self.pager.frame = CGRectMake(0, 192, w, 16);
+    NSInteger n = (NSInteger)self.news.count;
+    for (NSInteger i = 0; i < n; i++) {
+        UIView *card = [self.scroll viewWithTag:100 + (int)i];
+        card.frame = CGRectMake(16 + i * w, 5, w - 32, 180);
+    }
+    self.scroll.contentSize = CGSizeMake(w * MAX(n, 1), 190);
+}
+@end
+
+@implementation LGAboutCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _descLabel = [[UILabel alloc] init];
+    _descLabel.font = [UIFont systemFontOfSize:15];
+    _descLabel.textColor = UIColor.secondaryLabelColor;
+    _descLabel.numberOfLines = 0;
+    [self.contentView addSubview:_descLabel];
+    return self;
+}
++ (CGFloat)heightForSource:(NSDictionary *)src width:(CGFloat)width {
+    NSString *t = LGString(src[@"desc"]).length ? LGString(src[@"desc"]) : LGString(src[@"subtitle"]);
+    if (!t.length) t = @" ";
+    CGRect r = [t boundingRectWithSize:CGSizeMake(width - 32, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15]} context:nil];
+    return ceil(r.size.height) + 16 + 12;
+}
+- (void)configureWithSource:(NSDictionary *)src {
+    self.descLabel.text = LGString(src[@"desc"]).length ? LGString(src[@"desc"]) : LGString(src[@"subtitle"]);
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat h = self.contentView.bounds.size.height;
+    self.descLabel.frame = CGRectMake(16, 8, w - 32, h - 8 - 12);
+}
+@end
+
+@interface LGNewsFeedCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *bannerView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *captionLabel;
+@property (nonatomic, strong) UIView *appCard;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UIButton *installButton;
+@property (nonatomic, strong) UILabel *updateBadge;
+@property (nonatomic, copy) NSString *iconURLString;
+@property (nonatomic, copy) NSString *bannerURLString;
+@property (nonatomic, copy) void (^onInstall)(void);
+@property (nonatomic, assign) BOOL hasApp;
++ (CGFloat)heightForNews:(NSDictionary *)news app:(NSDictionary *)app width:(CGFloat)width;
+- (void)configureWithNews:(NSDictionary *)news app:(NSDictionary *)app installed:(NSDictionary *)installed;
+@end
+
+@implementation LGNewsFeedCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _bannerView = [[UIImageView alloc] init];
+    _bannerView.contentMode = UIViewContentModeScaleAspectFill;
+    _bannerView.layer.cornerRadius = 20;
+    _bannerView.layer.masksToBounds = YES;
+    _bannerView.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    [self.contentView addSubview:_bannerView];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    _titleLabel.numberOfLines = 2;
+    [self.contentView addSubview:_titleLabel];
+    _captionLabel = [[UILabel alloc] init];
+    _captionLabel.font = [UIFont systemFontOfSize:13];
+    _captionLabel.textColor = UIColor.secondaryLabelColor;
+    _captionLabel.numberOfLines = 2;
+    [self.contentView addSubview:_captionLabel];
+    _appCard = [[UIView alloc] init];
+    _appCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    _appCard.layer.cornerRadius = 20;
+    [self.contentView addSubview:_appCard];
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.layer.cornerRadius = 12;
+    _iconView.layer.masksToBounds = YES;
+    _iconView.backgroundColor = UIColor.systemBackgroundColor;
+    [_appCard addSubview:_iconView];
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_appCard addSubview:_nameLabel];
+    _subLabel = [[UILabel alloc] init];
+    _subLabel.font = [UIFont systemFontOfSize:13];
+    _subLabel.textColor = UIColor.secondaryLabelColor;
+    _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_appCard addSubview:_subLabel];
+    _installButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_installButton addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_appCard addSubview:_installButton];
+    _updateBadge = [[UILabel alloc] init];
+    _updateBadge.text = @"NEW UPDATE";
+    _updateBadge.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
+    _updateBadge.textAlignment = NSTextAlignmentCenter;
+    _updateBadge.layer.cornerRadius = 9;
+    _updateBadge.layer.masksToBounds = YES;
+    [_appCard addSubview:_updateBadge];
+    return self;
+}
+- (void)installTapped { if (self.onInstall) self.onInstall(); }
++ (CGFloat)heightForNews:(NSDictionary *)news app:(NSDictionary *)app width:(CGFloat)width {
+    CGFloat bw = width - 32;
+    CGFloat h = 5 + bw * 9.0 / 16.0 + 10 + 56;
+    if (app) h += 8 + 92 + 10;
+    else h += 10;
+    return h;
+}
+- (void)configureWithNews:(NSDictionary *)news app:(NSDictionary *)app installed:(NSDictionary *)installed {
+    self.hasApp = app != nil;
+    NSString *title = LGString(news[@"title"]);
+    NSString *ds = LGNewsDateString(LGString(news[@"date"]));
+    if (ds.length && ![title containsString:ds]) title = [NSString stringWithFormat:@"%@ · %@", title, ds];
+    self.titleLabel.text = title;
+    self.captionLabel.text = LGString(news[@"caption"]);
+    NSString *img = LGString(news[@"imageURL"]);
+    self.bannerURLString = img;
+    self.bannerView.image = nil;
+    UIColor *tint = LGSaturatedColor(LGHexColor(LGString(news[@"tint"])) ?: UIColor.systemIndigoColor);
+    self.bannerView.backgroundColor = img.length ? UIColor.secondarySystemBackgroundColor : tint;
+    if (img.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(img, ^(UIImage *im) { if ([ws.bannerURLString isEqualToString:img]) ws.bannerView.image = im; });
+    }
+    self.appCard.hidden = !app;
+    if (!app) return;
+    self.nameLabel.text = LGString(app[@"name"]);
+    self.subLabel.text = LGString(app[@"subtitle"]).length ? LGString(app[@"subtitle"]) : LGString(app[@"developer"]);
+    UIButton *nb = LGMakeInstallButton(app, installed);
+    self.installButton.backgroundColor = nb.backgroundColor;
+    self.installButton.enabled = nb.enabled;
+    [self.installButton setTitle:[nb titleForState:UIControlStateNormal] forState:UIControlStateNormal];
+    [self.installButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.installButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    self.installButton.layer.cornerRadius = 15;
+    LGApplyInstallBusyState(self.installButton, LGIsInstalling(LGString(app[@"bundle"])));
+    UIColor *atint = LGHexColor(LGString(app[@"tint"])) ?: UIColor.systemBlueColor;
+    self.updateBadge.backgroundColor = [atint colorWithAlphaComponent:0.16];
+    self.updateBadge.textColor = LGSaturatedColor(atint);
+    NSString *iconURL = LGString(app[@"iconURL"]);
+    self.iconURLString = iconURL;
+    self.iconView.image = nil;
+    if (iconURL.length) {
+        __weak typeof(self) ws = self;
+        LGLoadWebImage(iconURL, ^(UIImage *im) { if ([ws.iconURLString isEqualToString:iconURL]) ws.iconView.image = im; });
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat bw = w - 32;
+    CGFloat bh = bw * 9.0 / 16.0;
+    self.bannerView.frame = CGRectMake(16, 5, bw, bh);
+    CGFloat y = 5 + bh + 10;
+    self.titleLabel.frame = CGRectMake(16, y, bw, 22);
+    self.captionLabel.frame = CGRectMake(16, y + 22, bw, 34);
+    y += 56 + 8;
+    if (!self.hasApp) return;
+    self.appCard.frame = CGRectMake(16, y, bw, 92);
+    self.iconView.frame = CGRectMake(12, 12, 56, 56);
+    self.installButton.frame = CGRectMake(bw - 12 - 68, 20, 68, 30);
+    CGFloat tw = bw - 80 - 88;
+    self.nameLabel.frame = CGRectMake(80, 14, tw, 20);
+    self.subLabel.frame = CGRectMake(80, 38, tw, 17);
+    [self.updateBadge sizeToFit];
+    self.updateBadge.frame = CGRectMake(12, 72, MAX(self.updateBadge.bounds.size.width + 16, 86), 18);
+}
+@end
+
+@implementation LGSourceAllNewsViewController
+- (NSDictionary *)source { return [self.item[@"source"] isKindOfClass:NSDictionary.class] ? self.item[@"source"] : nil; }
+- (NSArray *)allApps { return [self.source[@"apps"] isKindOfClass:NSArray.class] ? self.source[@"apps"] : @[]; }
+- (NSArray *)allNews { return [self.source[@"news"] isKindOfClass:NSArray.class] ? self.source[@"news"] : @[]; }
+- (NSDictionary *)appForNews:(NSDictionary *)news {
+    NSString *bid = LGString(news[@"appID"]);
+    if (bid.length) for (NSDictionary *a in [self allApps]) if ([LGString(a[@"bundle"]) isEqualToString:bid]) return a;
+    return nil;
+}
+- (NSArray *)shownNews {
+    if (!self.onlyUpdates) return [self allNews];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *n in [self allNews]) {
+        NSDictionary *app = [self appForNews:n];
+        if (!app) continue;
+        NSString *inst = self.installed[LGString(app[@"bundle"])];
+        if (inst.length && LGCompareVersion(LGString(app[@"version"]), inst) == NSOrderedDescending) [out addObject:n];
+    }
+    return out;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"全部资讯";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.installed = self.installed ?: LGInstalledVersions();
+    UIButton *filter = [UIButton buttonWithType:UIButtonTypeSystem];
+    [filter setTitle:@"全部" forState:UIControlStateNormal];
+    filter.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    filter.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    filter.layer.cornerRadius = 14;
+    filter.contentEdgeInsets = UIEdgeInsetsMake(4, 12, 4, 12);
+    [filter sizeToFit];
+    filter.frame = CGRectMake(0, 0, filter.bounds.size.width + 8, 28);
+    [filter addTarget:self action:@selector(filterTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.filterButton = filter;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:filter];
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self applyTopInset];
+    [self.tableView registerClass:LGNewsFeedCell.class forCellReuseIdentifier:@"feed"];
+    [self.view addSubview:self.tableView];
+}
+- (void)applyTopInset {
+    // v50：同详情页
+    // v52：再加 24——参考视频里首张横幅顶在 137pt 左右
+    CGFloat top = LGOverlayTopBarHeight(self) + 24;
+    UIEdgeInsets in = UIEdgeInsetsMake(top, 0, 0, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(self.tableView.contentInset, in)) {
+        self.tableView.contentInset = in;
+        self.tableView.scrollIndicatorInsets = in;
+    }
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTopInset];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self applyTopInset];
+    LGFixSourceNavBar();
+}
+- (void)filterTapped {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"全部" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        ws.onlyUpdates = NO; [ws.filterButton setTitle:@"全部" forState:UIControlStateNormal]; [ws.tableView reloadData];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"仅有更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        ws.onlyUpdates = YES; [ws.filterButton setTitle:@"仅更新" forState:UIControlStateNormal]; [ws.tableView reloadData];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return (NSInteger)[self shownNews].count; }
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *n = [self shownNews][indexPath.row];
+    return [LGNewsFeedCell heightForNews:n app:[self appForNews:n] width:tableView.bounds.size.width];
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LGNewsFeedCell *cell = [tableView dequeueReusableCellWithIdentifier:@"feed" forIndexPath:indexPath];
+    NSDictionary *n = [self shownNews][indexPath.row];
+    NSDictionary *app = [self appForNews:n];
+    [cell configureWithNews:n app:app installed:self.installed];
+    cell.onInstall = ^{ if (app) LGInstallSourceApp(app); };
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *n = [self shownNews][indexPath.row];
+    NSDictionary *app = [self appForNews:n];
+    if (app) {
+        LGSourceAppDetailViewController *d = [[LGSourceAppDetailViewController alloc] init];
+        d.app = app; d.installed = self.installed;
+        [self.navigationController pushViewController:d animated:YES];
+    } else {
+        NSURL *u = [NSURL URLWithString:LGString(n[@"url"])];
+        if (u) [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
+    }
+}
+@end
+
+@implementation LGSourceAppDetailViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LGString(self.app[@"name"]);
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.installed = self.installed ?: LGInstalledVersions();
+    UIButton *ib = LGMakeInstallButton(self.app, self.installed);
+    [ib addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.installButton = ib;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:ib];
+    self.scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [self.view addSubview:self.scrollView];
+    [self applyTopInset];
+    [self layoutDetail];
+}
+- (void)applyTopInset {
+    // v50：同详情页，图标别被导航栏盖住
+    // v52：再加 48——参考视频里应用头卡顶在 173pt
+    CGFloat top = LGOverlayTopBarHeight(self) + 48;
+    UIEdgeInsets in = UIEdgeInsetsMake(top, 0, 0, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(self.scrollView.contentInset, in)) {
+        self.scrollView.contentInset = in;
+        self.scrollView.scrollIndicatorInsets = in;
+    }
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTopInset];
+    self.installed = LGInstalledVersions();
+    UIButton *nb = LGMakeInstallButton(self.app, self.installed);
+    self.installButton.backgroundColor = nb.backgroundColor;
+    self.installButton.enabled = nb.enabled;
+    [self.installButton setTitle:[nb titleForState:UIControlStateNormal] forState:UIControlStateNormal];
+    LGApplyInstallBusyState(self.installButton, LGIsInstalling(LGString(self.app[@"bundle"])));
+}
+// v58：安装完成/超时后刷新导航栏安装按钮（tick 调）
+- (void)refreshInstallButton {
+    self.installed = LGInstalledVersions();
+    UIButton *nb = LGMakeInstallButton(self.app, self.installed);
+    [nb addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.installButton = nb;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:nb];
+}
+- (void)installTapped { LGInstallSourceApp(self.app); }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // v51 兜底：万一哪一路布局回调没把内容建出来，这里再建一次，
+    // 绝不留空白页
+    if (!self.scrollView.subviews.count) [self layoutDetail];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self applyTopInset];
+    LGFixSourceNavBar();
+    [self layoutDetail];
+}
+- (void)layoutDetail {
+    CGFloat w = self.view.bounds.size.width;
+    if (w <= 0) return;
+    // v51：上次的 static lastW 是跨实例共享的——第二次打开详情页时
+    // 宽度没变就误判为“已建好”，内容直接没建出来。改实例变量。
+    if (fabs(w - self.lastLayoutWidth) < 0.5 && self.scrollView.subviews.count) return;
+    self.lastLayoutWidth = w;
+    for (UIView *v in self.scrollView.subviews.copy) [v removeFromSuperview];
+    NSDictionary *app = self.app;
+    CGFloat y = 16;
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(16, y, 72, 72)];
+    icon.contentMode = UIViewContentModeScaleAspectFill;
+    icon.layer.cornerRadius = 16;
+    icon.layer.masksToBounds = YES;
+    icon.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    [self.scrollView addSubview:icon];
+    NSString *iconURL = LGString(app[@"iconURL"]);
+    if (iconURL.length) LGLoadWebImage(iconURL, ^(UIImage *im) { icon.image = im; });
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(100, y + 2, w - 116, 26)];
+    name.text = LGString(app[@"name"]);
+    name.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    name.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.scrollView addSubview:name];
+    UILabel *dev = [[UILabel alloc] initWithFrame:CGRectMake(100, y + 30, w - 116, 18)];
+    dev.text = LGString(app[@"developer"]);
+    dev.font = [UIFont systemFontOfSize:14];
+    dev.textColor = UIColor.secondaryLabelColor;
+    [self.scrollView addSubview:dev];
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(100, y + 50, w - 116, 36)];
+    sub.text = LGString(app[@"subtitle"]);
+    sub.font = [UIFont systemFontOfSize:13];
+    sub.textColor = UIColor.secondaryLabelColor;
+    sub.numberOfLines = 2;
+    [self.scrollView addSubview:sub];
+    y += 88;
+    NSMutableArray *meta = [NSMutableArray array];
+    if (LGString(app[@"version"]).length) [meta addObject:[NSString stringWithFormat:@"版本 %@", LGString(app[@"version"])]];
+    NSString *ds = LGNewsDateString(LGString(app[@"date"]));
+    if (ds.length) [meta addObject:ds];
+    NSString *sz = LGFormatAppSize(app[@"size"]);
+    if (sz.length) [meta addObject:sz];
+    if (meta.count) {
+        UILabel *ml = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 18)];
+        ml.text = [meta componentsJoinedByString:@" · "];
+        ml.font = [UIFont systemFontOfSize:13];
+        ml.textColor = UIColor.secondaryLabelColor;
+        [self.scrollView addSubview:ml];
+        y += 24;
+    }
+    NSArray *shots = [app[@"screenshots"] isKindOfClass:NSArray.class] ? app[@"screenshots"] : @[];
+    if (shots.count) {
+        y += 8;
+        UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 24)];
+        h.text = @"截图"; h.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+        [self.scrollView addSubview:h];
+        y += 30;
+        UIScrollView *ss = [[UIScrollView alloc] initWithFrame:CGRectMake(0, y, w, 200)];
+        ss.showsHorizontalScrollIndicator = NO;
+        CGFloat sx = 16;
+        for (NSString *s in shots) {
+            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(sx, 0, 107, 190)];
+            iv.contentMode = UIViewContentModeScaleAspectFill;
+            iv.layer.cornerRadius = 12;
+            iv.layer.masksToBounds = YES;
+            iv.backgroundColor = UIColor.secondarySystemBackgroundColor;
+            [ss addSubview:iv];
+            LGLoadWebImage(s, ^(UIImage *im) { iv.image = im; });
+            sx += 107 + 10;
+        }
+        ss.contentSize = CGSizeMake(sx + 6, 200);
+        [self.scrollView addSubview:ss];
+        y += 200 + 16;
+    }
+    NSString *desc = LGString(app[@"desc"]);
+    if (desc.length) {
+        UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 24)];
+        h.text = @"介绍"; h.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+        [self.scrollView addSubview:h];
+        y += 30;
+        CGFloat th = [self textHeight:desc width:w - 32 font:[UIFont systemFontOfSize:15]];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, th)];
+        l.text = desc; l.font = [UIFont systemFontOfSize:15]; l.numberOfLines = 0;
+        [self.scrollView addSubview:l];
+        y += th + 16;
+    }
+    NSString *news = LGString(app[@"news"]);
+    if (news.length) {
+        UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 24)];
+        h.text = @"更新内容"; h.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+        [self.scrollView addSubview:h];
+        y += 30;
+        NSMutableArray *vmeta = [NSMutableArray array];
+        if (LGString(app[@"version"]).length) [vmeta addObject:LGString(app[@"version"])];
+        if (ds.length) [vmeta addObject:ds];
+        if (vmeta.count) {
+            UILabel *vl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 18)];
+            vl.text = [vmeta componentsJoinedByString:@" · "];
+            vl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+            vl.textColor = UIColor.secondaryLabelColor;
+            [self.scrollView addSubview:vl];
+            y += 22;
+        }
+        CGFloat th = [self textHeight:news width:w - 32 font:[UIFont systemFontOfSize:15]];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, th)];
+        l.text = news; l.font = [UIFont systemFontOfSize:15]; l.numberOfLines = 0;
+        [self.scrollView addSubview:l];
+        y += th + 16;
+    }
+    self.scrollView.contentSize = CGSizeMake(w, y + 24);
+}
+- (CGFloat)textHeight:(NSString *)text width:(CGFloat)width font:(UIFont *)font {
+    if (!text.length) return 0;
+    CGRect r = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{NSFontAttributeName: font} context:nil];
+    return ceil(r.size.height);
+}
+@end
+
+@implementation LGSourceAppListViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.listTitle;
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.installed = self.installed ?: LGInstalledVersions();
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self applyTopInset];
+    [self.tableView registerClass:LGFeaturedAppCell.class forCellReuseIdentifier:@"feat"];
+    [self.view addSubview:self.tableView];
+}
+- (void)applyTopInset {
+    // v50：同详情页
+    // v52：再加 24，与全部资讯页保持一致的顶部留白
+    CGFloat top = LGOverlayTopBarHeight(self) + 24;
+    UIEdgeInsets in = UIEdgeInsetsMake(top, 0, 0, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(self.tableView.contentInset, in)) {
+        self.tableView.contentInset = in;
+        self.tableView.scrollIndicatorInsets = in;
+    }
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTopInset];
+    self.installed = LGInstalledVersions();
+    [self.tableView reloadData];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self applyTopInset];
+    LGFixSourceNavBar();
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return (NSInteger)self.apps.count; }
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath { return 86; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LGFeaturedAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"feat" forIndexPath:indexPath];
+    NSDictionary *app = self.apps[indexPath.row];
+    [cell configureWithApp:app installed:self.installed];
+    cell.onInstall = ^{ LGInstallSourceApp(app); };
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    LGSourceAppDetailViewController *d = [[LGSourceAppDetailViewController alloc] init];
+    d.app = self.apps[indexPath.row];
+    d.installed = self.installed;
+    [self.navigationController pushViewController:d animated:YES];
+}
+@end
+
+// —— 源界面嵌入：与网格同一套路（子控制器盖住标签页的内容层，LC 的
+// 导航栏与标签栏保持原生）。源标签页没有横幅那样的锚点，靠标签顺序
+// 定位：LCTabView 的顺序是 源 / App / 插件 / 设置，先在各标签子树里
+// 找带横幅的那个（App 页），它前一位就是源页；横幅还没生成时退回
+// 「四标签则第 0 个是源页」。——
+static BOOL LGSubtreeHasClass(UIViewController *vc, Class cls) {
+    if (!vc) return NO;
+    if ([vc isKindOfClass:cls]) return YES;
+    for (UIViewController *c in vc.childViewControllers) if (LGSubtreeHasClass(c, cls)) return YES;
+    return NO;
+}
+
+static UINavigationController *LGFindNavIn(UIViewController *vc) {
+    if (!vc) return nil;
+    if ([vc isKindOfClass:UINavigationController.class]) return (UINavigationController *)vc;
+    for (UIViewController *c in vc.childViewControllers) {
+        UINavigationController *n = LGFindNavIn(c);
+        if (n) return n;
+    }
+    return nil;
+}
+
+static UITabBarController *LGFindTabBarController(void) {
+    UIWindow *w = LGHostWindow();
+    if (!w.rootViewController) return nil;
+    NSMutableArray<UIViewController *> *stack = [NSMutableArray arrayWithObject:w.rootViewController];
+    while (stack.count) {
+        UIViewController *c = stack.lastObject;
+        [stack removeLastObject];
+        if ([c isKindOfClass:UITabBarController.class]) return (UITabBarController *)c;
+        [stack addObjectsFromArray:c.childViewControllers];
+        if (c.presentedViewController) [stack addObject:c.presentedViewController];
+    }
+    return nil;
+}
+
+// —— v45 源界面改覆盖层方案（参考 LCSourceGrid 的做法，lian 提供）：
+// v42–v44 往 SwiftUI 层级里嵌的路子在 iOS 27 上走不通（标签控制器
+// 0 个子控制器、每页各自的 TabHostingController、源页导航不在 App
+// 导航的父级子树里）。改成把自己的导航控制器作覆盖层挂到窗口根层级，
+// 靠标签栏选中项的标题判断当前是否在「源」标签页，是才显示——完全
+// 绕开 SwiftUI 的内部层级。——
+static NSString *LGDiagInfo = @"";
+static UINavigationController *LGSrcNav = nil;
+static BOOL LGSrcOverlayShown = NO;
+
+static UITabBar *LGFindTabBar(void) {
+    UITabBarController *tc = LGFindTabBarController();
+    if (tc.tabBar.items.count) return tc.tabBar;
+    UIWindow *w = LGKeyWindow();
+    if (!w) return nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:(UIView *)w];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:UITabBar.class] && ((UITabBar *)v).items.count) return (UITabBar *)v;
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return nil;
+}
+
+static BOOL LGOnSourcesTab(UITabBar *bar) {
+    if (!bar) return NO;
+    UITabBarItem *sel = bar.selectedItem;
+    NSString *low = (sel.title ?: @"").lowercaseString;
+    LGDiagInfo = [NSString stringWithFormat:@"标签 %lu 个，选中「%@」", (unsigned long)bar.items.count, sel.title ?: @""];
+    if ([low isEqualToString:@"源"] || [low isEqualToString:@"sources"] || [low isEqualToString:@"软件源"]) return YES;
+    // 标题读不到时的退路：LC 标签顺序固定（源/App/模块/设置），
+    // ≥3 个标签且选中第一个即源页（2 个标签时没有源页，不触发）
+    if (!low.length && bar.items.count >= 3 && sel == bar.items.firstObject) return YES;
+    return NO;
+}
+
+static BOOL LGMountSourceOverlay(void) {
+    UIWindow *w = LGKeyWindow();
+    if (!w.rootViewController) return NO;
+    // v55：按原生架构，覆盖层直接挂在窗口的根控制器（托管 LCTabView
+    // 的 UIHostingController）下面——它的安全区是对的（54），导航栏
+    // 自然落在状态栏下方。之前找的那个 UITabBarController 是
+    // SwiftUI 内部的、0 个 viewControllers，安全区是 0，导航栏
+    // 才会被摆到 y=0 压住状态栏。
+    UIViewController *parent = w.rootViewController;
+    if (!LGSrcNav) {
+        if (!LGSrcList) LGSrcList = [[LGSourceListViewController alloc] init];
+        LGSrcNav = [[UINavigationController alloc] initWithRootViewController:LGSrcList];
+        LGSrcNav.view.backgroundColor = UIColor.systemBackgroundColor;
+        LGSrcNav.navigationBarHidden = YES;
+        LGSrcNav.view.hidden = YES; // v57：预挂载时默认藏着，只在源标签页才显示
+        // v55：父级改成根控制器后安全区本身就是 54，不再补
+        // additionalSafeAreaInsets——补了会叠成 108，导航栏反而过低。
+        // v54 的 LGFixSourceNavBar 仍留着当兜底。
+    }
+    if (LGSrcNav.parentViewController == parent && LGSrcNav.view.superview == parent.view) return YES;
+    if (LGSrcNav.parentViewController) {
+        [LGSrcNav willMoveToParentViewController:nil];
+        [LGSrcNav.view removeFromSuperview];
+        [LGSrcNav removeFromParentViewController];
+    }
+    [parent addChildViewController:LGSrcNav];
+    [parent.view addSubview:LGSrcNav.view];
+    [LGSrcNav didMoveToParentViewController:parent];
+    return YES;
+}
+
+// v54：additionalSafeAreaInsets 不一定能把导航栏顶下去（导航栏是
+// 导航控制器自己摆的），这里直接把栏框到状态栏下方：栏高 44，
+// 顶在状态栏底沿。已经在下方的（下沿 > 90）不动，不跟系统打架。
+// 每秒 tick 与各详情页布局时都会调一次，push/pop 后也能自己回来。
+static void LGFixSourceNavBar(void) {
+    if (!LGSrcNav || LGSrcNav.navigationBarHidden) return;
+    UINavigationBar *bar = LGSrcNav.navigationBar;
+    if (CGRectGetMaxY(bar.frame) > 90) return;
+    CGFloat sbH = LGKeyWindow().windowScene.statusBarManager.statusBarFrame.size.height;
+    if (sbH < 20) sbH = 54;
+    CGFloat w = bar.frame.size.width;
+    if (w <= 0) w = LGSrcNav.view.bounds.size.width;
+    if (w <= 0) return;
+    bar.frame = CGRectMake(0, sbH, w, 44);
+}
+
+static void LGLayoutSourceOverlay(UITabBar *bar) {
+    if (!LGSrcNav.parentViewController) return;
+    UIView *pv = LGSrcNav.parentViewController.view;
+    CGRect f = pv.bounds;
+    if (bar && bar.window) {
+        CGRect barInParent = [bar convertRect:bar.bounds toView:pv];
+        if (barInParent.origin.y > 100 && barInParent.origin.y < f.size.height) f.size.height = barInParent.origin.y;
+    } else if (f.size.height > 83) {
+        f.size.height -= 83;
+    }
+    LGSrcNav.view.frame = f;
+    [pv bringSubviewToFront:LGSrcNav.view];
+}
+
+static NSTimer *LGSrcTimer = nil;
+static BOOL LGSrcInTick = NO;
+static int LGSrcFailStreak = 0;
+static BOOL LGSrcDiagShown = NO;
+// v58：安装完成/超时后刷新当前页的安装按钮（详情/应用列表/全部资讯是表，
+// 应用详情页是导航栏按钮）。正在装的集合由源 tick 每 0.1 秒检查。
+static void LGRefreshInstallButtons(void) {
+    UIViewController *top = LGSrcNav ? LGSrcNav.topViewController : nil;
+    if (!top) return;
+    if ([top respondsToSelector:@selector(refreshInstallButton)]) {
+        [top performSelector:@selector(refreshInstallButton)];
+        return;
+    }
+    if ([top respondsToSelector:@selector(setInstalled:)] && [top respondsToSelector:@selector(tableView)]) {
+        [top performSelector:@selector(setInstalled:) withObject:LGInstalledVersions()];
+        UITableView *tv = [top performSelector:@selector(tableView)];
+        [tv reloadData];
+    }
+}
+
+static void LGSourceTick(void) {
+    if (!LGIsHostUI()) return;
+    if (!LGSrcTimer) {
+        // v57：源覆盖层改 0.1 秒快轮询——原来靠 0.35 秒的监视 tick，
+        // 点源标签页后原界面要闪最多 0.35 秒才被盖住。
+        LGSrcTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { LGSourceTick(); }];
+    }
+    if (LGSrcInTick) return;
+    LGSrcInTick = YES;
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        UITabBar *bar = LGFindTabBar();
+        // v57：预挂载——不管当前是不是源标签页，都先把覆盖层建好挂上
+        // （藏着），点源标签页时只剩取消隐藏，不再付创建的耗时。
+        LGMountSourceOverlay();
+        if (LGOnSourcesTab(bar)) {
+            if (LGMountSourceOverlay()) {
+                LGLayoutSourceOverlay(bar);
+                if (!LGSrcOverlayShown) {
+                    LGSrcOverlayShown = YES;
+                    LGSrcNav.view.hidden = NO;
+                    [LGSrcList refreshOnShow];
+                }
+                // 导航栏状态按栈顶定死：列表页藏、详情页显，防止被别的
+                // 切换漏掉（v45 详情页曾出现无导航栏、搜索栏顶到状态栏）
+                // v49：导航栏只在源列表页隐藏，详情/全部资讯/应用详情/
+                // 应用列表页一律显示（返回 + 移除/安装按钮都在导航栏上）
+                BOOL onList = (LGSrcNav.topViewController == (UIViewController *)LGSrcList);
+                [LGSrcNav setNavigationBarHidden:onList animated:NO];
+                LGFixSourceNavBar();
+                LGSrcFailStreak = 0;
+            }
+        } else {
+            if (LGSrcOverlayShown) {
+                LGSrcOverlayShown = NO;
+                LGSrcNav.view.hidden = YES;
+            }
+            if (!bar && ++LGSrcFailStreak == 25 && !LGSrcDiagShown) {
+                // 标签栏一直找不到时弹一次诊断，便于截图定位
+                LGSrcDiagShown = YES;
+                UIViewController *top = LGTopViewController();
+                if (top) LGShowAlert(top, @"LCGridHome 源界面未接管", @"未找到标签栏。\n请截图发我。");
+            }
+        }
+        if (LGSrcList && LGSrcOverlayShown && LGSrcSyncWithDefaults()) [LGSrcList.tableView reloadData];
+        // v58：安装完成/超时后刷新按钮（下载中 → 已安装 / 回到免费）
+        if (LGInstallingApps().count) {
+            NSDictionary *inst = LGInstalledVersions();
+            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            BOOL changed = NO;
+            for (NSString *bid in [LGInstallingApps().allKeys copy]) {
+                NSTimeInterval started = [LGInstallingApps()[bid] doubleValue];
+                if (inst[bid] || now - started > 600) { [LGInstallingApps() removeObjectForKey:bid]; changed = YES; }
+            }
+            if (changed) LGRefreshInstallButtons();
+        }
+    }
+    LGSrcInTick = NO;
+}
+
 #pragma mark - 入口
 
 static int LGInstallTries = 0;
@@ -3115,12 +5401,14 @@ static void LGInstallPass(void) {
             NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
             BOOL autoShow = [d objectForKey:LGPrefAutoShow] ? [d boolForKey:LGPrefAutoShow] : YES;
             LGPrewarm();
+            LGSourceTick();
             BOOL embedded = (LGGrid && LGGrid.parentViewController) || LGEmbedGrid();
             if (embedded) {
                 LGRemoveCover(YES);
                 LGStartWatcher();
                 if (!LGDidAutoPresent) {
                     LGDidAutoPresent = YES;
+                    LGGridDiagBase = NSDate.timeIntervalSinceReferenceDate;
                     LGGrid.view.hidden = !autoShow;
                     LGSetFloatButtonVisible(!autoShow);
                 } else {
