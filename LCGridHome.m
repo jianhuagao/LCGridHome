@@ -4240,11 +4240,14 @@ static CGFloat LGOverlayTopBarHeight(UIViewController *vc) {
 - (void)configureWithSource:(NSDictionary *)src;
 @end
 
-@interface LGSourceAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface LGSourceAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (nonatomic, copy) NSString *listTitle;
 @property (nonatomic, strong) NSArray *apps;
 @property (nonatomic, strong) NSDictionary *installed;
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UISearchBar *searchBar;
+@property (nonatomic, copy) NSString *query;
+- (NSArray *)visibleApps;
 @end
 
 @interface LGSourceAppDetailViewController : UIViewController
@@ -5125,19 +5128,63 @@ static NSString *LGNewsDateString(NSString *raw) {
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
     self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // v59：顶部固定搜索栏（126 个 App 靠翻页找太慢），不随列表滚动
+    self.searchBar = [[UISearchBar alloc] init];
+    self.searchBar.placeholder = @"搜索应用";
+    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    self.searchBar.delegate = self;
+    self.searchBar.backgroundColor = UIColor.systemBackgroundColor;
+    self.searchBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:self.searchBar];
     [self applyTopInset];
     [self.tableView registerClass:LGFeaturedAppCell.class forCellReuseIdentifier:@"feat"];
     [self.view addSubview:self.tableView];
+    // 搜索栏固定在表之上，滚动时不被盖住
+    [self.view bringSubviewToFront:self.searchBar];
 }
 - (void)applyTopInset {
     // v50：同详情页
     // v52：再加 24，与全部资讯页保持一致的顶部留白
-    CGFloat top = LGOverlayTopBarHeight(self) + 24;
+    // v59：搜索栏贴在导航栏下沿（高 52），列表内容从搜索栏下方再空 8 开始
+    CGFloat barTop = LGOverlayTopBarHeight(self);
+    self.searchBar.frame = CGRectMake(0, barTop, self.view.bounds.size.width, 52);
+    CGFloat top = barTop + 52 + 8;
     UIEdgeInsets in = UIEdgeInsetsMake(top, 0, 0, 0);
     if (!UIEdgeInsetsEqualToEdgeInsets(self.tableView.contentInset, in)) {
         self.tableView.contentInset = in;
         self.tableView.scrollIndicatorInsets = in;
     }
+}
+- (NSArray *)visibleApps {
+    if (!self.query.length) return self.apps;
+    NSString *q = self.query.lowercaseString;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *app in self.apps) {
+        NSString *name = [LGString(app[@"name"]) lowercaseString];
+        NSString *dev = [LGString(app[@"developer"]) lowercaseString];
+        NSString *sub = [LGString(app[@"subtitle"]) lowercaseString];
+        if ([name containsString:q] || [dev containsString:q] || [sub containsString:q]) [out addObject:app];
+    }
+    return out;
+}
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    self.query = searchText;
+    [self.tableView reloadData];
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    [searchBar setShowsCancelButton:YES animated:YES];
+}
+- (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
+    [searchBar setShowsCancelButton:NO animated:YES];
+}
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    searchBar.text = @"";
+    self.query = @"";
+    [searchBar resignFirstResponder];
+    [self.tableView reloadData];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -5150,18 +5197,19 @@ static NSString *LGNewsDateString(NSString *raw) {
     [self applyTopInset];
     LGFixSourceNavBar();
 }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return (NSInteger)self.apps.count; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return (NSInteger)[self visibleApps].count; }
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath { return 86; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     LGFeaturedAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"feat" forIndexPath:indexPath];
-    NSDictionary *app = self.apps[indexPath.row];
+    NSDictionary *app = [self visibleApps][indexPath.row];
     [cell configureWithApp:app installed:self.installed];
     cell.onInstall = ^{ LGInstallSourceApp(app); };
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [self.searchBar resignFirstResponder];
     LGSourceAppDetailViewController *d = [[LGSourceAppDetailViewController alloc] init];
-    d.app = self.apps[indexPath.row];
+    d.app = [self visibleApps][indexPath.row];
     d.installed = self.installed;
     [self.navigationController pushViewController:d animated:YES];
 }
