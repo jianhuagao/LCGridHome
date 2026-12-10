@@ -28,8 +28,9 @@
 //
 // v25 起读 LC「源」页用户自加的源（宿主偏好 LCAltStoreSourceURLs）做
 // 更新提醒：宿主启动与下拉刷新时拉源 JSON、按 Bundle ID 与已装版本
-// 比对，可更新的 App 图标右上角有蓝底上箭头角标、顶栏下方出横幅；
-// 点横幅进列表，点「更新」发 LC 自己的 InstallAppNotification 走它
+// 比对，可更新的 App 图标右上角有蓝底上箭头角标、标题栏里出「更新」
+// 按钮（仅有更新时显示）；点按钮进列表，点「更新」发 LC 自己的
+// InstallAppNotification 走它的安装流程（与在「源」页点安装等价）。
 // 的安装流程（与在「源」页点安装等价）。
 //
 // v42 起把「源」标签页也接管成 SideStore 的界面：源列表是彩色大卡片
@@ -332,15 +333,15 @@ static NSArray<NSDictionary *> *LGScanApps(void) {
 
 // 读 LC「源」页用户自加的源（存在宿主 standard UserDefaults 的
 // LCAltStoreSourceURLs 里，插件与宿主同进程、同容器，可直读），拉源
-// JSON 与已装版本比对；结果供图标更新角标与顶栏更新横幅使用。
+// JSON 与已装版本比对；结果供图标更新角标与标题栏「更新」按钮使用。
 static NSMutableDictionary<NSString *, NSDictionary *> *LGUpdateMap; // bundleId -> 更新信息
 static BOOL LGUpdateCheckRunning = NO;
 static NSTimeInterval LGUpdateLastCheck = 0;
 static NSString *const LGUpdatesChangedNotification = @"LGGridHomeUpdatesChanged";
 
 // 更新状态变化的通知走两个通道：NSNotificationCenter + 网格注册的
-// 直接回调。实测在 LC 里只靠通知时横幅偶尔不刷新（角标已清、横幅要
-// 杀掉 LC 重启才消失），直接回调兜底保证实时对齐。
+// 直接回调。实测在 LC 里只靠通知时更新按钮偶尔不刷新（角标已清、按钮
+// 要杀掉 LC 重启才消失），直接回调兜底保证实时对齐。
 static void (^LGUpdateUIHook)(void) = nil;
 static void LGNotifyUpdatesChanged(void) {
     [[NSNotificationCenter defaultCenter] postNotificationName:LGUpdatesChangedNotification object:nil];
@@ -1570,7 +1571,11 @@ static UIView *LGMakeBadgeView(NSString *symbol, NSString *text, NSString *named
     _iconView = [[UIImageView alloc] init];
     _iconView.contentMode = UIViewContentModeScaleAspectFill;
     _iconView.clipsToBounds = YES;
-    _iconView.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    // 底色改透明：LC 给的图标图片边缘带透明边，之前这里的
+    // secondarySystemBackgroundColor 会从透明边透出来，在每个图标外
+    // 围出一圈白色圆角框；透明后图标直接贴在背景图上，圆角、角标、
+    // 大小和间距都不动。
+    _iconView.backgroundColor = UIColor.clearColor;
     [self.contentView addSubview:_iconView];
     _nameLabel = [[UILabel alloc] init];
     _nameLabel.font = [UIFont systemFontOfSize:11];
@@ -1733,6 +1738,12 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden);
 // 做法，否则 12MP 原图主线程解码会卡滚动。
 
 static NSString *const LGPrefWallpaperEnabled = @"LCGridHomeWallpaperEnabled";
+// 图标文字颜色：默认 NO = 黑色（现状）；菜单里选「白色字体」后存 YES。
+static NSString *const LGPrefLabelWhite = @"LCGridHomeLabelColorWhite";
+// 图标名、区段头「App」大标题、宿主导航栏「App」都用这个颜色。
+static UIColor *LGLabelColor(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefLabelWhite] ? UIColor.whiteColor : UIColor.blackColor;
+}
 
 static NSString *LGWallpaperDir(BOOL create) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -1803,9 +1814,8 @@ static void LGRemoveWallpaper(void) {
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) NSLayoutConstraint *barTop;
 @property (nonatomic, strong) UIView *bar;
-@property (nonatomic, strong) UIView *updateBanner;
-@property (nonatomic, strong) UILabel *updateBannerLabel;
-@property (nonatomic, strong) NSLayoutConstraint *updateBannerHeight;
+@property (nonatomic, strong) UIButton *updateButton;
+@property (nonatomic, strong) NSLayoutConstraint *updateButtonWidthC;
 @property (nonatomic, assign) NSTimeInterval lastSyncTime;
 @property (nonatomic, assign) NSInteger lastSyncIndex;
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -1873,6 +1883,18 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     return nil;
 }
 
+// 把一棵视图子树里所有文本等于 text 的标签都刷成指定颜色
+// （宿主导航栏里的「App」：行内小标题和大标题都可能在里面，
+// UIKit 可能重建这些标签，布局周期里每次都压一次才跟得住）。
+static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *color) {
+    if (!root || !text.length || !color) return;
+    if ([root isKindOfClass:UILabel.class]) {
+        UILabel *l = (UILabel *)root;
+        if ([l.text isEqualToString:text]) l.textColor = color;
+    }
+    for (UIView *s in root.subviews) LGApplyColorToTitleLabels(s, text, color);
+}
+
 @implementation LGGridViewController
 
 - (void)viewDidLoad {
@@ -1907,6 +1929,7 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     UILabel *title = [[UILabel alloc] init];
     title.text = @"App";
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightBold];
+    title.textColor = LGLabelColor();
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:title];
     self.titleLabel = title;
@@ -1926,6 +1949,18 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     [bar addSubview:wpButton];
     self.wallpaperButton = wpButton;
 
+    // 更新入口：原来顶部的白色横幅已去掉，改成标题栏里的「更新」按钮，
+    // 放在「背景」左侧、样式与「背景」一致；无更新时在 refreshUpdateUI
+    // 里隐藏并把宽压成 0，不占位、不留空。点击走 updateButtonTapped。
+    UIButton *updButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [updButton setTitle:@"更新" forState:UIControlStateNormal];
+    updButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    updButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [updButton addTarget:self action:@selector(updateButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:updButton];
+    self.updateButton = updButton;
+    self.updateButtonWidthC = [updButton.widthAnchor constraintEqualToConstant:0];
+
     self.searchBar = [[UISearchBar alloc] init];
     self.searchBar.placeholder = @"搜索";
     self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
@@ -1933,22 +1968,8 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:self.searchBar];
 
-    self.updateBanner = [[UIView alloc] init];
-    if (@available(iOS 13.0, *)) self.updateBanner.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.updateBanner.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.updateBanner];
-    self.updateBannerLabel = [[UILabel alloc] init];
-    self.updateBannerLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
-    self.updateBannerLabel.textColor = UIColor.systemBlueColor;
-    self.updateBannerLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.updateBanner addSubview:self.updateBannerLabel];
-    // 横幅点击改用 UIControl 覆盖层承接（手势识别在 LC 的 Hosting 层级
-    // 里实测不触发，UIControl 的 target-action 可靠）
-    UIControl *bannerTap = [[UIControl alloc] init];
-    bannerTap.translatesAutoresizingMaskIntoConstraints = NO;
-    [bannerTap addTarget:self action:@selector(updatesBannerTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.updateBanner addSubview:bannerTap];
-    self.updateBannerHeight = [self.updateBanner.heightAnchor constraintEqualToConstant:0];
+    // 更新横幅已去掉（白色横幅条会盖住背景图）：更新入口改成标题栏里的
+    // 「更新」按钮（见上），只在有更新时显示，点击走 updateButtonTapped。
 
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.minimumInteritemSpacing = 8;
@@ -1988,9 +2009,8 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     [self.counterLabel addGestureRecognizer:counterTap];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    // v60：barTop 现在是 updateBanner（固定顶栏）的顶边距——bar 已改做
-    // 区段头，不再固定在 self.view 上，横幅直接从导航栏下沿开始排。
-    self.barTop = [self.updateBanner.topAnchor constraintEqualToAnchor:self.view.topAnchor];
+    // 顶栏从 self.view 顶边开始排（更新横幅已去掉，不再占一格）。
+    self.barTop = [self.view.topAnchor constraintEqualToAnchor:self.view.topAnchor];
     [NSLayoutConstraint activateConstraints:@[
         self.barTop,
         [title.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:18],
@@ -1998,22 +2018,14 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         self.titleHeightC,
         [self.wallpaperButton.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-14],
         [self.wallpaperButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [title.trailingAnchor constraintLessThanOrEqualToAnchor:self.wallpaperButton.leadingAnchor constant:-8],
+        [self.updateButton.trailingAnchor constraintEqualToAnchor:self.wallpaperButton.leadingAnchor constant:-8],
+        [self.updateButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [title.trailingAnchor constraintLessThanOrEqualToAnchor:self.updateButton.leadingAnchor constant:-8],
         [self.searchBar.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
         [self.searchBar.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
         [self.searchBar.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
         [self.searchBar.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
-        [self.updateBanner.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.updateBanner.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        self.updateBannerHeight,
-        [self.updateBannerLabel.leadingAnchor constraintEqualToAnchor:self.updateBanner.leadingAnchor constant:18],
-        [self.updateBannerLabel.trailingAnchor constraintEqualToAnchor:self.updateBanner.trailingAnchor constant:-12],
-        [self.updateBannerLabel.centerYAnchor constraintEqualToAnchor:self.updateBanner.centerYAnchor],
-        [bannerTap.topAnchor constraintEqualToAnchor:self.updateBanner.topAnchor],
-        [bannerTap.bottomAnchor constraintEqualToAnchor:self.updateBanner.bottomAnchor],
-        [bannerTap.leadingAnchor constraintEqualToAnchor:self.updateBanner.leadingAnchor],
-        [bannerTap.trailingAnchor constraintEqualToAnchor:self.updateBanner.trailingAnchor],
-        [self.collectionView.topAnchor constraintEqualToAnchor:self.updateBanner.bottomAnchor],
+        [self.collectionView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [self.collectionView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.collectionView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [self.collectionView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
@@ -2050,24 +2062,21 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     [self refreshUpdateUI];
 }
 
-// 源更新检查有结果时刷新：横幅计数 + 图标角标
+// 源更新检查有结果时刷新：标题栏「更新」按钮显隐 + 图标更新角标。
+// 有更新才显示按钮；无更新时隐藏并把宽度压成 0，不占位、不留空。
+// 有无更新的判断复用原来的 LGUpdateMap.count，不重写更新检测。
 - (void)refreshUpdateUI {
     NSUInteger n = LGUpdateMap.count;
-    self.updateBannerHeight.constant = n ? 34 : 0;
-    self.updateBanner.hidden = (n == 0); // 高度约束之外再加 hidden 兜底
-    if (!n) self.updateBannerLabel.text = nil;
-    if (n) {
-        NSArray *vals = LGUpdateMap.allValues;
-        NSString *first = LGString(vals.firstObject[@"title"]);
-        self.updateBannerLabel.text = n > 1
-            ? [NSString stringWithFormat:@"↑ 有 %lu 个 App 可更新（%@ 等）", (unsigned long)n, first]
-            : [NSString stringWithFormat:@"↑ %@ 可更新到 %@", first, LGString(vals.firstObject[@"version"])];
-    }
+    BOOL has = (n > 0);
+    self.updateButton.hidden = !has;
+    self.updateButtonWidthC.active = !has;
     [self.collectionView reloadData];
     [self.view setNeedsLayout];
 }
 
-- (void)updatesBannerTapped {
+// 「更新」按钮入口（原来是顶部横幅的点击入口，逻辑不变）：
+// 打开更新列表，点行看更新说明、点更新走 LC 自己的安装流程。
+- (void)updateButtonTapped {
     [self.searchBar resignFirstResponder];
     if (!LGUpdateMap.count) return;
     NSArray *items = [LGUpdateMap.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -2108,6 +2117,9 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     }
     CGFloat wantTop = navBottom > 0 ? navBottom + 4 : self.view.safeAreaInsets.top;
     if (fabs(self.barTop.constant - wantTop) > 0.5) self.barTop.constant = wantTop;
+    // 宿主导航栏里的「App」标题也跟字体颜色选择走（导航栏标签是 LC
+    // 的，UIKit 可能重建它，布局周期里每次都压一次才跟得住）。
+    if (hostBar) LGApplyColorToTitleLabels(hostBar, self.titleLabel.text, LGLabelColor());
     // 双标题处理：只有拿到「宿主大标题真正画在屏幕上、且完整排在网格
     // 内容上方」的可见证据才藏自带标题——证据是同名大标签（全窗口扫描，
     // 或导航栏大标题视图内部的标题标签），且它自身到窗口的每一层都
@@ -2118,8 +2130,8 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         UIWindow *win = self.view.window ?: hostBar.window;
         if (win) {
             CGRect gv = [self.view convertRect:self.view.bounds toView:win];
-            // v60：标题已改做区段头，内容顶边 = 顶栏偏移 + 更新横幅高
-            CGFloat contentTop = gv.origin.y + self.barTop.constant + self.updateBannerHeight.constant;
+            // v60：标题已改做区段头，内容顶边 = 顶栏偏移（更新横幅已去掉）
+            CGFloat contentTop = gv.origin.y + self.barTop.constant;
             NSString *titleText = self.titleLabel.text;
             BOOL wantHide = LGDuplicateTitleAbove(win, self.view, titleText, contentTop);
             if (!wantHide) {
@@ -2188,14 +2200,14 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.apps = apps;
             [self pruneStaleUpdatesWithApps:apps];
-            [self refreshUpdateUI]; // 横幅与角标每次刷新都强制对齐一次
+            [self refreshUpdateUI]; // 更新按钮与角标每次刷新都强制对齐一次
             [self applyFilter];
             [self.collectionView layoutIfNeeded];
             [self syncOriginalListToVisible];
             [self.spinner stopAnimating];
             if (self.collectionView.refreshControl.refreshing) {
                 // 用户下拉刷新：强制同步查一遍源更新（不走半小时节流），
-                // 检查结束才收刷新动画，角标与横幅当场就是最新结果
+                // 检查结束才收刷新动画，角标与更新按钮当场就是最新结果
                 LGCheckForUpdatesWithCompletion(YES, ^{
                     [self.collectionView.refreshControl endRefreshing];
                 });
@@ -2384,6 +2396,7 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     LGGridCell *cell = [cv dequeueReusableCellWithReuseIdentifier:LGCellID forIndexPath:indexPath];
     NSDictionary *app = self.shown[indexPath.item];
     cell.nameLabel.text = app[@"title"];
+    cell.nameLabel.textColor = LGLabelColor();
     BOOL launchable = LGFlag(app[@"launchable"]);
     cell.iconView.alpha = launchable ? 1.0 : 0.5;
     cell.badge.hidden = launchable;
@@ -2531,6 +2544,16 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         }];
 }
 
+// 图标文字颜色选择后立即生效：区段头「App」大标题 + 所有图标名
+// （cellForItemAtIndexPath 里按同一偏好刷色，reloadData 即全刷）。
+// 宿主导航栏里的「App」在下一次布局周期里由 viewDidLayoutSubviews 补刷。
+- (void)applyLabelColor {
+    self.titleLabel.textColor = LGLabelColor();
+    if (self.hostTitleLabel) self.hostTitleLabel.textColor = LGLabelColor();
+    [self.collectionView reloadData];
+    [self.view setNeedsLayout];
+}
+
 // 首页背景图：换图只替换 bgImageView.image，不重建视图；viewDidLoad
 // 加载一次，reloadApps 不重复加载（LGGrid 是静态单例）。
 - (void)applyWallpaperImage:(UIImage *)image {
@@ -2542,6 +2565,16 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"首页背景图" message:@"选一张本地图片做整屏背景，图片固定不动、不会跟图标滚动。" preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"选择图片" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [weakSelf presentWallpaperPicker]; }]];
+    // 图标文字颜色：当前选中的一项前面打勾，选后立即生效，不用重启。
+    BOOL whiteLabel = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefLabelWhite];
+    [ac addAction:[UIAlertAction actionWithTitle:whiteLabel ? @"✓ 白色字体" : @"白色字体" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:LGPrefLabelWhite];
+        [weakSelf applyLabelColor];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:whiteLabel ? @"黑色字体" : @"✓ 黑色字体" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefLabelWhite];
+        [weakSelf applyLabelColor];
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"删除背景图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         LGRemoveWallpaper();
         [weakSelf applyWallpaperImage:nil];
