@@ -1763,6 +1763,10 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden);
 static NSString *const LGPrefWallpaperEnabled = @"LCGridHomeWallpaperEnabled";
 // 图标文字颜色：默认 NO = 黑色（现状）；菜单里选「白色字体」后存 YES。
 static NSString *const LGPrefLabelWhite = @"LCGridHomeLabelColorWhite";
+// 隐藏图标下方文字：默认 NO = 显示；菜单里选「隐藏图标文字」后存 YES。
+static NSString *const LGPrefHideIconLabels = @"LCGridHomeHideIconLabels";
+// 背景加深：默认 NO = 正常 0.3 遮罩；菜单里选「加深背景」后存 YES，遮罩提到 0.6。
+static NSString *const LGPrefWallpaperDimmed = @"LCGridHomeWallpaperDimmed";
 // 图标名、区段头「App」大标题、宿主导航栏「App」都用这个颜色。
 static UIColor *LGLabelColor(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefLabelWhite] ? UIColor.whiteColor : UIColor.blackColor;
@@ -1848,6 +1852,7 @@ static void LGRemoveWallpaper(void) {
 @property (nonatomic, strong) UILabel *counterLabel;
 @property (nonatomic, strong) UIImageView *bgImageView;
 @property (nonatomic, strong) UIView *bgDimView;
+- (void)applyDim; // 定义在 applyWallpaperImage 之前，viewDidLoad 里先刷一次暗度
 @property (nonatomic, strong) UIButton *wallpaperButton;
 @property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
@@ -1941,6 +1946,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     self.bgDimView.userInteractionEnabled = NO;
     self.bgDimView.hidden = (self.bgImageView.image == nil);
     [self.view addSubview:self.bgDimView];
+    [self applyDim];
 
     UIView *bar = [[UIView alloc] init];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1966,6 +1972,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     // 仍回原列表）。点开是操作表：选图 / 删除背景图 / 取消。
     UIButton *wpButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [wpButton setTitle:@"背景" forState:UIControlStateNormal];
+    // 按钮颜色跟随字体颜色配置（黑/白），不再是系统蓝色；点按态也同色。
+    [wpButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
+    [wpButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
     wpButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     wpButton.translatesAutoresizingMaskIntoConstraints = NO;
     [wpButton addTarget:self action:@selector(wallpaperButtonTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -1977,6 +1986,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     // 里隐藏并把宽压成 0，不占位、不留空。点击走 updateButtonTapped。
     UIButton *updButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [updButton setTitle:@"更新" forState:UIControlStateNormal];
+    // 同「背景」按钮：颜色跟随字体颜色配置（黑/白），不再是系统蓝色。
+    [updButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
+    [updButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
     updButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     updButton.translatesAutoresizingMaskIntoConstraints = NO;
     [updButton addTarget:self action:@selector(updateButtonTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -1997,7 +2009,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.minimumInteritemSpacing = 8;
     layout.minimumLineSpacing = 14;
-    layout.sectionInset = UIEdgeInsetsMake(10, 14, 24, 14);
+    // 底部留白 55 = 原来的 24 + 31：计数条上移了半个图标高（31pt），
+    // 多留的 31pt 让它与最后一行图标/图标名之间仍保持原来的 24pt 间距。
+    layout.sectionInset = UIEdgeInsetsMake(10, 14, 55, 14);
     self.collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     self.collectionView.dataSource = self;
     self.collectionView.delegate = self;
@@ -2022,7 +2036,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     // 挂在 collectionView 里当子视图，位置由 layoutCounter 按内容高度摆。
     self.counterLabel = [[UILabel alloc] init];
     self.counterLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    self.counterLabel.textColor = UIColor.secondaryLabelColor;
+    self.counterLabel.textColor = [LGLabelColor() colorWithAlphaComponent:0.8];
     self.counterLabel.textAlignment = NSTextAlignmentCenter;
     self.counterLabel.backgroundColor = UIColor.clearColor; // 背景图整屏时不留实色带
     self.counterLabel.userInteractionEnabled = YES;
@@ -2204,8 +2218,8 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
             break;
         }
     }
-    // 列表底部留白 = 底栏高度 + 计数条 28pt：计数条是内容页脚、摆在
-    // 内容末尾之后，这 28pt 留白就是它的位置，滚到最底时它停在底栏上方
+    // 列表底部留白 = 底栏高度 + 计数条 28pt：计数条摆在内容末尾之上
+    // 31pt（半个图标高），这 28pt 留白是它下方的空间，滚到最底时它停在底栏上方
     CGFloat need = tabBarHeight + 28 - self.collectionView.safeAreaInsets.bottom;
     if (need < 28) need = 28;
     if (fabs(self.collectionView.contentInset.bottom - need) > 0.5) {
@@ -2306,10 +2320,12 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     [self updateCounter];
 }
 
-// 计数条摆位：列表内容末尾之后、底部留白区内，随内容一起滚动
+// 计数条摆位：列表内容末尾之上 31pt（半个图标高，图标 62pt，用常量
+// 31，不在运行时取图标高度），随内容一起滚动；底部留白区（sectionInset
+// bottom 55）保证它与最后一行之间仍是原来的 24pt 间距。
 - (void)layoutCounter {
     if (!self.counterLabel) return;
-    self.counterLabel.frame = CGRectMake(0, self.collectionView.contentSize.height,
+    self.counterLabel.frame = CGRectMake(0, self.collectionView.contentSize.height - 31,
                                          self.collectionView.bounds.size.width, 28);
 }
 
@@ -2420,6 +2436,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     NSDictionary *app = self.shown[indexPath.item];
     cell.nameLabel.text = app[@"title"];
     cell.nameLabel.textColor = LGLabelColor();
+    // 隐藏图标文字：只把文字隐藏，nameLabel 的 frame、item 尺寸和行列
+    // 间距都不动，隐藏后图标上下左右间距与原来完全一致、视觉对齐。
+    cell.nameLabel.hidden = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
     BOOL launchable = LGFlag(app[@"launchable"]);
     cell.iconView.alpha = launchable ? 1.0 : 0.5;
     cell.badge.hidden = launchable;
@@ -2569,19 +2588,32 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
 
 // 图标文字颜色选择后立即生效：区段头「App」大标题 + 所有图标名
 // （cellForItemAtIndexPath 里按同一偏好刷色，reloadData 即全刷）。
+// 「更新」「背景」两个按钮和底部计数条也跟随这个颜色（计数带 0.8 透明度）。
 // 宿主导航栏里的「App」在下一次布局周期里由 viewDidLayoutSubviews 补刷。
 - (void)applyLabelColor {
     self.titleLabel.textColor = LGLabelColor();
     if (self.hostTitleLabel) self.hostTitleLabel.textColor = LGLabelColor();
+    [self.wallpaperButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
+    [self.wallpaperButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
+    [self.updateButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
+    [self.updateButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
+    self.counterLabel.textColor = [LGLabelColor() colorWithAlphaComponent:0.8];
     [self.collectionView reloadData];
     [self.view setNeedsLayout];
 }
 
 // 首页背景图：换图只替换 bgImageView.image，不重建视图；viewDidLoad
 // 加载一次，reloadApps 不重复加载（LGGrid 是静态单例）。
+// 背景遮罩暗度：默认 0.3；菜单里开「加深背景」后提到 0.6。无图时遮罩仍隐藏。
+- (void)applyDim {
+    BOOL dimmed = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefWallpaperDimmed];
+    self.bgDimView.backgroundColor = [UIColor colorWithWhite:0 alpha:(dimmed ? 0.6 : 0.3)];
+    self.bgDimView.hidden = (self.bgImageView.image == nil);
+}
+
 - (void)applyWallpaperImage:(UIImage *)image {
     self.bgImageView.image = image;
-    self.bgDimView.hidden = (image == nil);
+    [self applyDim];
 }
 
 - (void)wallpaperButtonTapped {
@@ -2597,6 +2629,23 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     [ac addAction:[UIAlertAction actionWithTitle:whiteLabel ? @"黑色字体" : @"✓ 黑色字体" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefLabelWhite];
         [weakSelf applyLabelColor];
+    }]];
+    // 隐藏图标文字：当前选中的一项前面打勾，选后立即生效，不用重启；
+    // 只隐藏文字不收起占位，图标间距与原来完全一致。
+    BOOL hideLabels = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
+    [ac addAction:[UIAlertAction actionWithTitle:hideLabels ? @"✓ 隐藏图标文字" : @"隐藏图标文字" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:LGPrefHideIconLabels];
+        [weakSelf.collectionView reloadData];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:hideLabels ? @"显示图标文字" : @"✓ 显示图标文字" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefHideIconLabels];
+        [weakSelf.collectionView reloadData];
+    }]];
+    // 背景加深：单项开关，当前开启时前面打勾，再点取消加深。
+    BOOL dimmed = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefWallpaperDimmed];
+    [ac addAction:[UIAlertAction actionWithTitle:dimmed ? @"✓ 加深背景" : @"加深背景" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:!dimmed forKey:LGPrefWallpaperDimmed];
+        [weakSelf applyDim];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"删除背景图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         LGRemoveWallpaper();
