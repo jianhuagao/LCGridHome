@@ -139,7 +139,7 @@ jobs:
           files: dist/LCGridHome.dylib
           generate_release_notes: false
           body: |
-                        ## LCGridHome ${{ github.ref_name }}
+            ## LCGridHome ${{ github.ref_name }}
 
             ### v1.1.1 变化
             - 顶部更新条改为「更新」按钮，放在「背景」按钮左侧；无更新时不显示，点它进更新列表
