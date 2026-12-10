@@ -1,0 +1,156 @@
+# Build LCGridHome.dylib on a GitHub-hosted macOS runner.
+#
+# Why this approach (primary):
+#   README says: rebuild with official LLVM clang + ld64.lld in two manual
+#   steps (-fixup_chains + -adhoc_codesign). The zig-bundled lld produces a
+#   different structure and LC's signing tool then produces an invalid
+#   signature. So this workflow uses the Apple clang driver from the
+#   runner's Xcode (xcrun --sdk iphoneos clang), which invokes Apple's ld64,
+#   with -Wl,-fixup_chains and an ad-hoc codesign step. No zig, no
+#   -fuse-ld=lld, no third-party linker.
+#
+# Why not Theos as the primary (alternative, documented, not used):
+#   The Makefile is a Theos tweak makefile, so `make` under Theos is a
+#   plausible fallback. But Theos needs a full install + iOS SDK on the
+#   runner, its default link step does not spell out -fixup_chains /
+#   adhoc codesign the way README prescribes, and its behaviour is harder
+#   to verify from the artifact alone (file / lipo / otool). If the manual
+#   clang path ever fails, try Theos as a fallback and compare the produced
+#   dylib with the checks in the "Verify dylib" step before trusting it.
+#
+# Triggers: push to main, pull requests, manual dispatch, and v* tags.
+# A release is created ONLY on a v* tag AND only after the dylib was
+# produced and verified in the same run, so a failed build cannot create
+# an empty release.
+
+name: Build LCGridHome.dylib
+
+"on":
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Compile LCGridHome.m (Apple clang, arm64, iOS 15.0 min)
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -Wno-deprecated-declarations \
+            -c LCGridHome.m \
+            -o LCGridHome.o
+
+      - name: Link LCGridHome.dylib (ld64, -fixup_chains)
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            LCGridHome.o \
+            -o LCGridHome.dylib \
+            -framework UIKit \
+            -framework Foundation \
+            -framework LocalAuthentication \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -framework CoreFoundation \
+            -framework PhotosUI \
+            -Wl,-fixup_chains
+
+      - name: Ad-hoc codesign
+        run: |
+          set -euo pipefail
+          codesign --force --sign - --timestamp=none LCGridHome.dylib
+          codesign --verify --verbose LCGridHome.dylib
+
+      - name: Verify dylib
+        run: |
+          set -euo pipefail
+          ls -lh LCGridHome.dylib
+          file LCGridHome.dylib
+          lipo -info LCGridHome.dylib
+          otool -L LCGridHome.dylib
+          lipo -info LCGridHome.dylib | grep -q 'arm64' || (echo 'dylib is not arm64' >&2; exit 1)
+          for fw in UIKit Foundation LocalAuthentication QuartzCore CoreGraphics CoreFoundation PhotosUI; do
+            otool -L LCGridHome.dylib | grep -q "$fw" || (echo "missing linked framework: $fw" >&2; exit 1)
+          done
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LCGridHome-dylib
+          path: LCGridHome.dylib
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Release on tag
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - name: Download dylib artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: LCGridHome-dylib
+          path: dist
+
+      - name: Verify downloaded dylib before release
+        run: |
+          set -euo pipefail
+          test -s dist/LCGridHome.dylib
+          file dist/LCGridHome.dylib
+          lipo -info dist/LCGridHome.dylib
+
+      - name: Create GitHub release with dylib
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/LCGridHome.dylib
+          generate_release_notes: false
+          body: |
+            ## LCGridHome v1.1.0 — 首页背景图
+
+            新增：固定整屏首页背景图。
+            - 点顶部「App」标题栏右侧的「背景」按钮，用系统选图器（PHPicker）选一张本地图片
+            - 图片固定整屏显示，不跟图标滚动，从顶部 App 标题到最底部
+            - 图片存 LC 私有 `Documents/LCGridHome/wallpaper.jpg`，点「背景」→「删除背景图」恢复默认
+
+            ## 安装
+
+            1. 把 `LCGridHome.dylib` 放进 LC 私有 `Documents/Tweaks` 根目录
+            2. 在 LC 的「模块/Tweaks」页用 Sign All Tweaks 给它签名
+            3. LC 设置里连点版本号 5 次打开开发者选项，开启 Load Tweaks to LiveContainer Itself
+            4. 完全退出 LC 再重开
+
+            注意：此 dylib 未在真机上验证过，装机前请先确认 LC 版本与签名流程与 README 一致.
