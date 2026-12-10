@@ -120,6 +120,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
       - name: Download dylib artifact
         uses: actions/download-artifact@v4
         with:
@@ -133,29 +136,39 @@ jobs:
           file dist/LCGridHome.dylib
           lipo -info dist/LCGridHome.dylib
 
+      - name: Build release body from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          awk -v tag="## ${TAG}" '
+            $0 == tag { on=1; next }
+            on && /^## / { exit }
+            on && !seen && /^$/ { next }
+            on { seen=1; print }
+          ' CHANGELOG.md > /tmp/notes.md
+          test -s /tmp/notes.md || { echo "CHANGELOG.md has no section for ${TAG}" >&2; exit 1; }
+          {
+            echo "## LCGridHome ${TAG}"
+            echo
+            cat /tmp/notes.md
+            echo '### 首页背景图'
+            echo '- 点顶部「App」标题栏右侧的「设置」按钮，用系统选图器（PHPicker）选一张本地图片'
+            echo '- 图片固定整屏显示，不跟图标滚动，从顶部 App 标题到最底部'
+            echo '- 图片存 LC 私有 `Documents/LCGridHome/wallpaper.jpg`，点「设置」→「删除背景图」恢复默认'
+            echo
+            echo '## 安装'
+            echo
+            echo '1. 把 `LCGridHome.dylib` 放进 LC 私有 `Documents/Tweaks` 根目录'
+            echo '2. 在 LC 的「模块/Tweaks」页用 Sign All Tweaks 给它签名'
+            echo '3. LC 设置里连点版本号 5 次打开开发者选项，开启 Load Tweaks to LiveContainer Itself'
+            echo '4. 完全退出 LC 再重开'
+            echo
+            echo '注意：此 dylib 未在真机上验证过，装机前请先确认 LC 版本与签名流程与 README 一致。'
+          } > release-body.md
+
       - name: Create GitHub release with dylib
         uses: softprops/action-gh-release@v2
         with:
           files: dist/LCGridHome.dylib
           generate_release_notes: false
-          body: |
-            ## LCGridHome ${{ github.ref_name }}
-
-            ### v1.1.4 变化
-            - 「更新」「设置」按钮间隔加宽，「背景」按钮改名「设置」
-            - 隐藏图标文字后纵向间距缩减，与横向间距一致
-            - 隐藏图标文字改为单项开关，与「加深背景」一样点一下切换
-
-            ### 首页背景图
-            - 点顶部「App」标题栏右侧的「背景」按钮，用系统选图器（PHPicker）选一张本地图片
-            - 图片固定整屏显示，不跟图标滚动，从顶部 App 标题到最底部
-            - 图片存 LC 私有 `Documents/LCGridHome/wallpaper.jpg`，点「背景」→「删除背景图」恢复默认
-
-            ## 安装
-
-            1. 把 `LCGridHome.dylib` 放进 LC 私有 `Documents/Tweaks` 根目录
-            2. 在 LC 的「模块/Tweaks」页用 Sign All Tweaks 给它签名
-            3. LC 设置里连点版本号 5 次打开开发者选项，开启 Load Tweaks to LiveContainer Itself
-            4. 完全退出 LC 再重开
-
-            注意：此 dylib 未在真机上验证过，装机前请先确认 LC 版本与签名流程与 README 一致。
+          body_path: release-body.md
