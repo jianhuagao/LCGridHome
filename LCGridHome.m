@@ -1588,6 +1588,12 @@ static UIView *LGMakeBadgeView(NSString *symbol, NSString *text, NSString *named
     _iconView = [[UIImageView alloc] init];
     _iconView.contentMode = UIViewContentModeScaleAspectFill;
     _iconView.clipsToBounds = YES;
+    // iOS 图标是连续曲率 squircle，不是普通圆角矩形；layer 默认的圆角是
+    // 普通圆弧，两边形状对不上，白就从角上露出来。部署目标 iOS 15，可用
+    // iOS 13+ 的 cornerCurve。注意：LGIconForApp 重绘里的遮罩是圆角矩形
+    // （UIBezierPath 无连续曲率 API），它的角落在 squircle 裁剪之内，角部
+    // 透明，不会露白；占位图不走重绘，正好由这里的 squircle 裁剪兜底。
+    if (@available(iOS 13.0, *)) _iconView.layer.cornerCurve = kCACornerCurveContinuous;
     // 底色保持透明：上一轮以为白圈是这里的 secondarySystemBackgroundColor
     // 从图标透明边透出来的，真机证明不是——白在图片像素里（见 LGIconForApp
     // 的重绘：图标本体是内嵌圆角矩形，四周带白底），白边已在重绘时用圆角遮罩
