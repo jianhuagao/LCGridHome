@@ -1767,6 +1767,12 @@ static NSString *const LGPrefLabelWhite = @"LCGridHomeLabelColorWhite";
 static NSString *const LGPrefHideIconLabels = @"LCGridHomeHideIconLabels";
 // 背景加深：默认 NO = 正常 0.3 遮罩；菜单里选「加深背景」后存 YES，遮罩提到 0.6。
 static NSString *const LGPrefWallpaperDimmed = @"LCGridHomeWallpaperDimmed";
+// 隐藏搜索栏：默认 NO = 显示；菜单里选「隐藏搜索栏」后存 YES，整块搜索栏区域去掉。
+static NSString *const LGPrefHideSearchBar = @"LCGridHomeHideSearchBar";
+// 隐藏顶部「App」大标题：默认 NO = 显示；菜单里选「隐藏顶部标题」后存 YES。
+static NSString *const LGPrefHideTitle = @"LCGridHomeHideTitle";
+// 隐藏宿主导航栏右上角筛选按钮：默认 NO = 显示；菜单里选「隐藏筛选按钮」后存 YES。
+static NSString *const LGPrefHideFilterButton = @"LCGridHomeHideFilterButton";
 // 图标名、区段头「App」大标题、宿主导航栏「App」都用这个颜色。
 static UIColor *LGLabelColor(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefLabelWhite] ? UIColor.whiteColor : UIColor.blackColor;
@@ -1847,13 +1853,18 @@ static void LGRemoveWallpaper(void) {
 @property (nonatomic, assign) NSInteger lastSyncIndex;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) NSLayoutConstraint *titleHeightC;
+@property (nonatomic, strong) NSLayoutConstraint *searchBarHeightC;
 @property (nonatomic, assign) BOOL hideOwnTitle;
 @property (nonatomic, weak) UILabel *hostTitleLabel;
+@property (nonatomic, weak) UIButton *filterButtonRef;
 @property (nonatomic, strong) UILabel *counterLabel;
 @property (nonatomic, strong) UIImageView *bgImageView;
 @property (nonatomic, strong) UIView *bgDimView;
 - (void)applyDim; // 定义在 applyWallpaperImage 之前，viewDidLoad 里先刷一次暗度
 - (void)applyGridSpacing; // 隐藏图标文字时把行距反推成等于横向图标间距
+- (void)applySearchBarVisibility; // 搜索栏显隐：隐藏时高度压 0、整块区域去掉
+- (void)applyHeaderVisibility; // 顶部标题显隐：用户偏好隐藏 || 去重隐藏
+- (void)applyFilterButtonVisibility:(UINavigationBar *)hostBar; // 宿主导航栏筛选按钮显隐
 @property (nonatomic, strong) UIButton *wallpaperButton;
 @property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
@@ -1922,6 +1933,67 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
         if ([l.text isEqualToString:text]) l.textColor = color;
     }
     for (UIView *s in root.subviews) LGApplyColorToTitleLabels(s, text, color);
+}
+
+// 在宿主导航栏子树里找右上角的筛选/排序按钮（≡，圆圈内三横线）：
+// 识别按以下顺序，先命中的为准——
+// 1）accessibilityLabel 含 Filter/Sort/筛选/排序的按钮；
+// 2）图标是系统图 line.3.horizontal.decrease(.circle) 的按钮
+//    （系统图有缓存，指针比较通常成立）；
+// 3）兜底：子树里 x 最靠右的按钮（截图里 ≡ 就是最右边的）。
+// 只找、不隐藏；显隐由 applyFilterButtonVisibility 按偏好每轮压一次。
+static UIButton *LGFindButtonWithAccessibility(UIView *root) {
+    if ([root isKindOfClass:UIButton.class]) {
+        UIButton *b = (UIButton *)root;
+        NSString *label = b.accessibilityLabel ?: @"";
+        if ([label localizedCaseInsensitiveContainsString:@"filter"] ||
+            [label localizedCaseInsensitiveContainsString:@"sort"] ||
+            [label containsString:@"筛选"] || [label containsString:@"排序"]) return b;
+    }
+    for (UIView *s in root.subviews) {
+        UIButton *f = LGFindButtonWithAccessibility(s);
+        if (f) return f;
+    }
+    return nil;
+}
+
+static UIButton *LGFindButtonWithImage(UIView *root, UIImage *a, UIImage *b, UIImage *c) {
+    if ([root isKindOfClass:UIButton.class]) {
+        UIButton *btn = (UIButton *)root;
+        UIImage *img = btn.currentImage ?: btn.imageView.image;
+        UIImage *bg = [btn backgroundImageForState:UIControlStateNormal];
+        if ((img && (img == a || img == b || img == c)) ||
+            (bg && (bg == a || bg == b || bg == c))) return btn;
+    }
+    for (UIView *s in root.subviews) {
+        UIButton *f = LGFindButtonWithImage(s, a, b, c);
+        if (f) return f;
+    }
+    return nil;
+}
+
+static void LGFindRightmostButton(UIView *root, UIView *hostBar, UIButton **best, CGFloat *bestMaxX) {
+    if ([root isKindOfClass:UIButton.class]) {
+        UIButton *b = (UIButton *)root;
+        CGRect r = [b convertRect:b.bounds toView:hostBar];
+        if (CGRectGetMaxX(r) > *bestMaxX) { *bestMaxX = CGRectGetMaxX(r); *best = b; }
+    }
+    for (UIView *s in root.subviews) LGFindRightmostButton(s, hostBar, best, bestMaxX);
+}
+
+static UIButton *LGFindFilterButton(UIView *hostBar) {
+    if (!hostBar) return nil;
+    UIButton *b = LGFindButtonWithAccessibility(hostBar);
+    if (b) return b;
+    UIImage *i1 = [UIImage systemImageNamed:@"line.3.horizontal.decrease.circle"];
+    UIImage *i2 = [UIImage systemImageNamed:@"line.3.horizontal.decrease"];
+    UIImage *i3 = [UIImage systemImageNamed:@"line.3.horizontal.circle"];
+    b = LGFindButtonWithImage(hostBar, i1, i2, i3);
+    if (b) return b;
+    UIButton *best = nil;
+    CGFloat bestMaxX = -1;
+    LGFindRightmostButton(hostBar, hostBar, &best, &bestMaxX);
+    return best;
 }
 
 @implementation LGGridViewController
@@ -2003,13 +2075,15 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     self.searchBar.delegate = self;
     self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:self.searchBar];
+    // 搜索栏高度约束：隐藏时激活压成 0，整块区域去掉（见 applySearchBarVisibility）。
+    self.searchBarHeightC = [self.searchBar.heightAnchor constraintEqualToConstant:0];
 
     // 更新横幅已去掉（白色横幅条会盖住背景图）：更新入口改成标题栏里的
     // 「更新」按钮（见上），只在有更新时显示，点击走 updateButtonTapped。
 
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.minimumInteritemSpacing = 8;
-    layout.minimumLineSpacing = 14;
+    layout.minimumLineSpacing = 10;
     // 底部留白 55 = 原来的 24 + 31：计数条上移了半个图标高（31pt），
     // 多留的 31pt 让它与最后一行图标/图标名之间仍保持原来的 24pt 间距。
     layout.sectionInset = UIEdgeInsetsMake(10, 14, 55, 14);
@@ -2075,6 +2149,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     LGUpdateUIHook = ^{ [weakSelf refreshUpdateUI]; };
     [self reloadApps];
     [self refreshUpdateUI];
+    // 上次保存的显隐偏好重启后生效：搜索栏 / 顶部标题。
+    [self applySearchBarVisibility];
+    [self applyHeaderVisibility];
 }
 
 // 每次列表刷新后本地修剪更新提醒：已装版本已追上源版本（刚更新完）
@@ -2159,6 +2236,9 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     // 宿主导航栏里的「App」标题也跟字体颜色选择走（导航栏标签是 LC
     // 的，UIKit 可能重建它，布局周期里每次都压一次才跟得住）。
     if (hostBar) LGApplyColorToTitleLabels(hostBar, self.titleLabel.text, LGLabelColor());
+    // 宿主导航栏右上角筛选按钮（≡）按偏好显隐：LC 可能重建导航栏，
+    // 布局周期里每次都压一次才跟得住；只 hidden，不改导航栏其他东西。
+    if (hostBar) [self applyFilterButtonVisibility:hostBar];
     // 双标题处理：只有拿到「宿主大标题真正画在屏幕上、且完整排在网格
     // 内容上方」的可见证据才藏自带标题——证据是同名大标签（全窗口扫描，
     // 或导航栏大标题视图内部的标题标签），且它自身到窗口的每一层都
@@ -2200,10 +2280,8 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
             }
             if (wantHide != self.hideOwnTitle) {
                 self.hideOwnTitle = wantHide;
-                self.titleLabel.hidden = wantHide;
-                self.titleHeightC.constant = wantHide ? 0 : 34;
-                // v60：标题显隐会改区段头高度，刷新布局让头跟着变
-                [self.collectionView.collectionViewLayout invalidateLayout];
+                // 标题显隐统一走 applyHeaderVisibility（用户偏好隐藏 || 去重隐藏）
+                [self applyHeaderVisibility];
             }
         }
     }
@@ -2322,7 +2400,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     [self updateCounter];
 }
 
-// 网格行距：显示文字时行距固定 14pt；隐藏文字时把行距反推成
+// 网格行距：显示文字时行距固定 10pt；隐藏文字时把行距反推成
 // 纵向图标间距等于横向图标间距。横向图标间距 = (itemW - icon) + 8
 // （cell 两侧留白 + minimumInteritemSpacing）；纵向图标间距 =
 // minimumLineSpacing + 4（隐藏时 cell 高 icon+4，图标上下各留 2pt，
@@ -2333,7 +2411,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.collectionView.collectionViewLayout;
     if (![layout isKindOfClass:UICollectionViewFlowLayout.class]) return;
     BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
-    CGFloat want = 14;
+    CGFloat want = 10;
     if (hide) {
         CGFloat width = self.collectionView.bounds.size.width;
         if (width <= 0) return; // 布局未完成，等 viewDidLayoutSubviews 再算
@@ -2346,6 +2424,59 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
         layout.minimumLineSpacing = want;
         [layout invalidateLayout];
     }
+}
+
+// 搜索栏显隐：隐藏时整块区域去掉（高度约束压成 0），图标往上顶；
+// 隐藏前先清空搜索词并重刷过滤，否则搜过后隐藏、列表还停在过滤状态且没法清除。
+// viewDidLoad 末尾调一次，让上次保存的隐藏状态重启后生效。
+- (void)applySearchBarVisibility {
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideSearchBar];
+    if (hide) {
+        [self.searchBar resignFirstResponder];
+        self.searchBar.text = @"";
+        [self applyFilter];
+    }
+    self.searchBar.hidden = hide;
+    self.searchBarHeightC.active = hide;
+    [self.collectionView.collectionViewLayout invalidateLayout];
+}
+
+// 顶部「App」大标题显隐：用户偏好隐藏 || 去重隐藏（宿主大标题重复时）。
+// 隐藏时行高留 20 不留 0：两按钮 centerY 锚在标题中心，按钮本身约 20pt
+// 高，行高 20 正好装下按钮；用 0 会让按钮向上溢出 bar 顶边。标题隐藏且
+// 搜索栏也隐藏时 bar 高 = 6+20+2+0 = 28，按钮不溢出。只在值真的变了时
+// 才改约束并 invalidateLayout，避免布局死循环。
+- (void)applyHeaderVisibility {
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideTitle] || self.hideOwnTitle;
+    CGFloat wantH = hide ? 20 : 34;
+    if (self.titleLabel.hidden != hide || fabs(self.titleHeightC.constant - wantH) > 0.5) {
+        self.titleLabel.hidden = hide;
+        self.titleHeightC.constant = wantH;
+        [self.collectionView.collectionViewLayout invalidateLayout];
+    }
+}
+
+// 宿主导航栏右上角筛选按钮显隐：hostBar 传 nil 时自己从父链找导航栏。
+// 找到的按钮存 weak 引用复用；旧按钮已不在窗口上（导航栏被重建）时重新扫。
+// 只 hidden，不改导航栏其他东西。
+- (void)applyFilterButtonVisibility:(UINavigationBar *)hostBar {
+    if (!hostBar) {
+        for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
+            if ([p isKindOfClass:UINavigationController.class]) {
+                hostBar = ((UINavigationController *)p).navigationBar;
+                break;
+            }
+        }
+    }
+    if (!hostBar) return;
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideFilterButton];
+    UIButton *b = self.filterButtonRef;
+    if (b && !b.window) b = nil; // 导航栏被重建、旧按钮已不在窗口上，重新扫
+    if (!b) {
+        b = LGFindFilterButton(hostBar);
+        self.filterButtonRef = b;
+    }
+    if (b) b.hidden = hide;
 }
 
 // 计数条摆位：列表内容末尾之上 31pt（半个图标高，图标 62pt，用常量
@@ -2678,6 +2809,27 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     [ac addAction:[UIAlertAction actionWithTitle:dimmed ? @"✓ 加深背景" : @"加深背景" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [[NSUserDefaults standardUserDefaults] setBool:!dimmed forKey:LGPrefWallpaperDimmed];
         [weakSelf applyDim];
+    }]];
+    // 隐藏搜索栏：单项开关，当前隐藏时前面打勾，再点恢复显示；
+    // 隐藏时整块搜索栏区域去掉（高 0），图标往上顶。
+    BOOL hideSearchBar = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideSearchBar];
+    [ac addAction:[UIAlertAction actionWithTitle:hideSearchBar ? @"✓ 隐藏搜索栏" : @"隐藏搜索栏" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:!hideSearchBar forKey:LGPrefHideSearchBar];
+        [weakSelf applySearchBarVisibility];
+    }]];
+    // 隐藏顶部标题：单项开关，当前隐藏时前面打勾，再点恢复显示；
+    // 藏的是区段头里的大字「App」，不是宿主导航栏居中的小 App。
+    BOOL hideTitle = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideTitle];
+    [ac addAction:[UIAlertAction actionWithTitle:hideTitle ? @"✓ 隐藏顶部标题" : @"隐藏顶部标题" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:!hideTitle forKey:LGPrefHideTitle];
+        [weakSelf applyHeaderVisibility];
+    }]];
+    // 隐藏筛选按钮：单项开关，当前隐藏时前面打勾，再点恢复显示；
+    // 藏的是宿主导航栏右上角药丸里的 ≡ 按钮，立即在当前导航栏上应用一次。
+    BOOL hideFilterButton = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideFilterButton];
+    [ac addAction:[UIAlertAction actionWithTitle:hideFilterButton ? @"✓ 隐藏筛选按钮" : @"隐藏筛选按钮" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:!hideFilterButton forKey:LGPrefHideFilterButton];
+        [weakSelf applyFilterButtonVisibility:nil];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"删除背景图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         LGRemoveWallpaper();
