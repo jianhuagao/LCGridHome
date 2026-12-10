@@ -1769,10 +1769,14 @@ static NSString *const LGPrefHideIconLabels = @"LCGridHomeHideIconLabels";
 static NSString *const LGPrefWallpaperDimmed = @"LCGridHomeWallpaperDimmed";
 // 隐藏搜索栏：默认 NO = 显示；菜单里选「隐藏搜索栏」后存 YES，整块搜索栏区域去掉。
 static NSString *const LGPrefHideSearchBar = @"LCGridHomeHideSearchBar";
-// 隐藏顶部「App」大标题：默认 NO = 显示；菜单里选「隐藏顶部标题」后存 YES。
+// 隐藏宿主导航栏顶部居中的「App」字样：默认 NO = 显示；菜单里选「隐藏顶部标题」后存 YES。
+// （v1.1.6 起不管区段头左边的大字「App」，大字只由去重逻辑控制。）
 static NSString *const LGPrefHideTitle = @"LCGridHomeHideTitle";
 // 隐藏宿主导航栏右上角筛选按钮：默认 NO = 显示；菜单里选「隐藏筛选按钮」后存 YES。
 static NSString *const LGPrefHideFilterButton = @"LCGridHomeHideFilterButton";
+// 隐藏宿主导航栏左上角问号按钮：默认 YES = 隐藏（registerDefaults 注册默认值，
+// 菜单里改过之后以存的值为准）；隐藏时左药丸跟着收窄，不留空位。
+static NSString *const LGPrefHideHelpButton = @"LCGridHomeHideHelpButton";
 // 图标名、区段头「App」大标题、宿主导航栏「App」都用这个颜色。
 static UIColor *LGLabelColor(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefLabelWhite] ? UIColor.whiteColor : UIColor.blackColor;
@@ -1857,14 +1861,17 @@ static void LGRemoveWallpaper(void) {
 @property (nonatomic, assign) BOOL hideOwnTitle;
 @property (nonatomic, weak) UILabel *hostTitleLabel;
 @property (nonatomic, weak) UIButton *filterButtonRef;
+@property (nonatomic, weak) UIButton *helpButtonRef;
 @property (nonatomic, strong) UILabel *counterLabel;
 @property (nonatomic, strong) UIImageView *bgImageView;
 @property (nonatomic, strong) UIView *bgDimView;
 - (void)applyDim; // 定义在 applyWallpaperImage 之前，viewDidLoad 里先刷一次暗度
 - (void)applyGridSpacing; // 隐藏图标文字时把行距反推成等于横向图标间距
 - (void)applySearchBarVisibility; // 搜索栏显隐：隐藏时高度压 0、整块区域去掉
-- (void)applyHeaderVisibility; // 顶部标题显隐：用户偏好隐藏 || 去重隐藏
+- (void)applyHeaderVisibility; // 区段头大标题显隐：只由去重逻辑控制
 - (void)applyFilterButtonVisibility:(UINavigationBar *)hostBar; // 宿主导航栏筛选按钮显隐
+- (void)applyHostTitleVisibility:(UINavigationBar *)hostBar; // 宿主导航栏顶部居中「App」显隐
+- (void)applyHelpButtonVisibility:(UINavigationBar *)hostBar; // 宿主导航栏左上角问号按钮显隐
 @property (nonatomic, strong) UIButton *wallpaperButton;
 @property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
@@ -1935,6 +1942,18 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     for (UIView *s in root.subviews) LGApplyColorToTitleLabels(s, text, color);
 }
 
+// 把一棵视图子树里所有文本等于 text 的标签按偏好藏/显
+// （宿主导航栏顶部居中的「App」：行内小标题和大标题都可能在里面，
+// UIKit 可能重建这些标签，布局周期里每次都压一次才跟得住）。
+static void LGSetTitleLabelsHidden(UIView *root, NSString *text, BOOL hidden) {
+    if (!root || !text.length) return;
+    if ([root isKindOfClass:UILabel.class]) {
+        UILabel *l = (UILabel *)root;
+        if ([l.text isEqualToString:text]) l.hidden = hidden;
+    }
+    for (UIView *s in root.subviews) LGSetTitleLabelsHidden(s, text, hidden);
+}
+
 // 在宿主导航栏子树里找右上角的筛选/排序按钮（≡，圆圈内三横线）：
 // 识别按以下顺序，先命中的为准——
 // 1）accessibilityLabel 含 Filter/Sort/筛选/排序的按钮；
@@ -1996,10 +2015,137 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     return best;
 }
 
+// 在子树里找标题文字等于 title 的按钮（currentTitle 或 titleLabel.text）。
+static UIButton *LGFindButtonWithTitle(UIView *root, NSString *title) {
+    if ([root isKindOfClass:UIButton.class]) {
+        UIButton *b = (UIButton *)root;
+        if ([b.currentTitle isEqualToString:title] || [b.titleLabel.text isEqualToString:title]) return b;
+    }
+    for (UIView *s in root.subviews) {
+        UIButton *f = LGFindButtonWithTitle(s, title);
+        if (f) return f;
+    }
+    return nil;
+}
+
+// 在子树里找 accessibilityLabel 含任一关键词的按钮。
+static UIButton *LGFindButtonWithAccessibilityStrings(UIView *root, NSArray<NSString *> *keys) {
+    if ([root isKindOfClass:UIButton.class]) {
+        NSString *label = ((UIButton *)root).accessibilityLabel ?: @"";
+        for (NSString *k in keys) {
+            if (k.length && [label localizedCaseInsensitiveContainsString:k]) return (UIButton *)root;
+        }
+    }
+    for (UIView *s in root.subviews) {
+        UIButton *f = LGFindButtonWithAccessibilityStrings(s, keys);
+        if (f) return f;
+    }
+    return nil;
+}
+
+// 在宿主导航栏左药丸里找问号按钮（?）：识别按以下顺序，先命中的为准——
+// 1）标题就是 "?" 的按钮；2）accessibilityLabel 含 ?/帮助/Help；
+// 3）图标是 questionmark 系统图的按钮；
+// 4）兜底：找到 "+" 按钮，取它所在容器里最右边的另一个按钮。
+// 只找、不隐藏；显隐由 applyHelpButtonVisibility 按偏好每轮压一次。
+static UIButton *LGFindHelpButton(UIView *hostBar) {
+    if (!hostBar) return nil;
+    UIButton *b = LGFindButtonWithTitle(hostBar, @"?");
+    if (b) return b;
+    b = LGFindButtonWithAccessibilityStrings(hostBar, @[@"?", @"帮助", @"help"]);
+    if (b) return b;
+    UIImage *q1 = [UIImage systemImageNamed:@"questionmark"];
+    UIImage *q2 = [UIImage systemImageNamed:@"questionmark.circle"];
+    b = LGFindButtonWithImage(hostBar, q1, q2, nil);
+    if (b) return b;
+    UIButton *plus = LGFindButtonWithTitle(hostBar, @"+");
+    if (!plus) plus = LGFindButtonWithImage(hostBar, [UIImage systemImageNamed:@"plus"], nil, nil);
+    if (!plus || !plus.superview) return nil;
+    UIButton *best = nil;
+    CGFloat bestMaxX = -1;
+    for (UIView *s in plus.superview.subviews) {
+        if (s == plus || ![s isKindOfClass:UIButton.class]) continue;
+        CGFloat m = CGRectGetMaxX(s.frame);
+        if (m > bestMaxX) { bestMaxX = m; best = (UIButton *)s; }
+    }
+    return best;
+}
+
+// 药丸容器收缩/恢复（修复 1、4 共用）：把容器里最右边的按钮藏起时，容器
+// 宽度减掉该按钮宽 + 它与左边相邻按钮的间隙，右边缘（右药丸）或左边缘
+// （左药丸）不动，不留空位。容器原始 frame 与收缩量第一次见到容器时记
+// 在关联对象上（LC 重建导航栏时新容器第一次出现一定是完整宽度的），之后
+// 每次按记录值算，不依赖按钮被移动过的 frame。frame 和宽度约束两种手段
+// 都上：容器若有定宽约束就同步改 constant；没有就只改 frame，靠每轮布局
+// 重压一次顶住（布局周期内约束重算与重压在同一个 runloop 里完成，
+// 视觉上不会闪回完整宽度）。
+static char LGOriginalPillFrameKey;
+static char LGPillCollapseAmountKey;
+
+static NSLayoutConstraint *LGPillWidthConstraint(UIView *container) {
+    for (NSLayoutConstraint *c in container.constraints) {
+        if (c.firstItem == container && c.firstAttribute == NSLayoutAttributeWidth && !c.secondItem) return c;
+    }
+    if (container.superview) {
+        for (NSLayoutConstraint *c in container.superview.constraints) {
+            if (c.firstItem == container && c.firstAttribute == NSLayoutAttributeWidth && !c.secondItem) return c;
+        }
+    }
+    return nil;
+}
+
+static void LGSetPillButtonCollapsed(UIButton *button, BOOL collapse, BOOL shiftRight) {
+    if (!button) return;
+    UIView *container = button.superview;
+    if (!container || !container.superview) return;
+    // 相邻按钮：同一容器里紧贴在它左边的另一个 UIButton。
+    UIButton *sibling = nil;
+    CGFloat bestGap = CGFLOAT_MAX;
+    for (UIView *s in container.subviews) {
+        if (s == button || ![s isKindOfClass:UIButton.class]) continue;
+        if (CGRectGetMaxX(s.frame) > CGRectGetMinX(button.frame)) continue;
+        CGFloat gap = CGRectGetMinX(button.frame) - CGRectGetMaxX(s.frame);
+        if (gap < bestGap) { bestGap = gap; sibling = (UIButton *)s; }
+    }
+    if (!sibling || bestGap == CGFLOAT_MAX) return; // 结构不对，不猜
+    NSValue *origV = objc_getAssociatedObject(container, &LGOriginalPillFrameKey);
+    NSNumber *amountN = objc_getAssociatedObject(container, &LGPillCollapseAmountKey);
+    if (!origV || !amountN) {
+        // 第一次见到这个容器：此时一定是 LC 刚建好的完整宽度；宽为 0
+        // 说明还没排好版，先跳过，等下一轮布局再记。
+        if (container.frame.size.width <= 0) return;
+        CGFloat removed = button.frame.size.width + bestGap;
+        if (removed <= 0) return;
+        objc_setAssociatedObject(container, &LGOriginalPillFrameKey, [NSValue valueWithCGRect:container.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(container, &LGPillCollapseAmountKey, @(removed), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        origV = objc_getAssociatedObject(container, &LGOriginalPillFrameKey);
+        amountN = objc_getAssociatedObject(container, &LGPillCollapseAmountKey);
+    }
+    CGRect orig = origV.CGRectValue;
+    CGFloat removed = amountN.doubleValue;
+    CGRect target = orig;
+    if (collapse) {
+        target.size.width = orig.size.width - removed;
+        if (shiftRight) target.origin.x = orig.origin.x + removed;
+    }
+    if (fabs(container.frame.size.width - target.size.width) > 0.5 ||
+        fabs(container.frame.origin.x - target.origin.x) > 0.5) {
+        container.frame = target;
+    }
+    NSLayoutConstraint *wc = LGPillWidthConstraint(container);
+    if (wc) {
+        CGFloat wantC = collapse ? orig.size.width - removed : orig.size.width;
+        if (fabs(wc.constant - wantC) > 0.5) wc.constant = wantC;
+    }
+}
+
 @implementation LGGridViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // 「隐藏问号按钮」默认 YES = 隐藏（registerDefaults 只给没存过的值兜底，
+    // 用户在菜单里改过之后以存的值为准）。放最前面，后面的偏好读取都受益。
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{LGPrefHideHelpButton: @YES}];
     if (@available(iOS 13.0, *)) self.view.backgroundColor = UIColor.systemBackgroundColor;
     else self.view.backgroundColor = UIColor.whiteColor;
 
@@ -2083,7 +2229,7 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
 
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.minimumInteritemSpacing = 8;
-    layout.minimumLineSpacing = 10;
+    layout.minimumLineSpacing = 0; // 显示文字时的初始值，见 applyGridSpacing
     // 底部留白 55 = 原来的 24 + 31：计数条上移了半个图标高（31pt），
     // 多留的 31pt 让它与最后一行图标/图标名之间仍保持原来的 24pt 间距。
     layout.sectionInset = UIEdgeInsetsMake(10, 14, 55, 14);
@@ -2149,7 +2295,8 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     LGUpdateUIHook = ^{ [weakSelf refreshUpdateUI]; };
     [self reloadApps];
     [self refreshUpdateUI];
-    // 上次保存的显隐偏好重启后生效：搜索栏 / 顶部标题。
+    // 上次保存的显隐偏好重启后生效：搜索栏；大标题去重状态也在这里刷一次。
+    // 宿主导航栏的「App」字样与「?」在 viewDidLayoutSubviews 里每轮压一次。
     [self applySearchBarVisibility];
     [self applyHeaderVisibility];
 }
@@ -2237,8 +2384,12 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     // 的，UIKit 可能重建它，布局周期里每次都压一次才跟得住）。
     if (hostBar) LGApplyColorToTitleLabels(hostBar, self.titleLabel.text, LGLabelColor());
     // 宿主导航栏右上角筛选按钮（≡）按偏好显隐：LC 可能重建导航栏，
-    // 布局周期里每次都压一次才跟得住；只 hidden，不改导航栏其他东西。
+    // 布局周期里每次都压一次才跟得住；隐藏时药丸容器一起收窄，不留空位。
     if (hostBar) [self applyFilterButtonVisibility:hostBar];
+    // 宿主导航栏顶部居中的「App」字样和左上角「?」按偏好显隐：同样每轮压一次；
+    // ? 默认隐藏，左药丸跟着收窄。
+    if (hostBar) [self applyHostTitleVisibility:hostBar];
+    if (hostBar) [self applyHelpButtonVisibility:hostBar];
     // 双标题处理：只有拿到「宿主大标题真正画在屏幕上、且完整排在网格
     // 内容上方」的可见证据才藏自带标题——证据是同名大标签（全窗口扫描，
     // 或导航栏大标题视图内部的标题标签），且它自身到窗口的每一层都
@@ -2280,7 +2431,7 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
             }
             if (wantHide != self.hideOwnTitle) {
                 self.hideOwnTitle = wantHide;
-                // 标题显隐统一走 applyHeaderVisibility（用户偏好隐藏 || 去重隐藏）
+                // 标题显隐统一走 applyHeaderVisibility（只由去重隐藏决定）
                 [self applyHeaderVisibility];
             }
         }
@@ -2400,26 +2551,26 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     [self updateCounter];
 }
 
-// 网格行距：显示文字时行距固定 10pt；隐藏文字时把行距反推成
-// 纵向图标间距等于横向图标间距。横向图标间距 = (itemW - icon) + 8
-// （cell 两侧留白 + minimumInteritemSpacing）；纵向图标间距 =
-// minimumLineSpacing + 4（隐藏时 cell 高 icon+4，图标上下各留 2pt，
-// 图标底边到 cell 底 2pt + 下一行图标顶边到 cell 顶 2pt）。
-// 所以 minimumLineSpacing = (itemW - icon) + 8 - 4。只在值变了时
-// 才改并 invalidateLayout，viewDidLayoutSubviews 里每轮调也不会死循环。
+// 网格行距：显示文字与隐藏文字都把行距反推成纵向图标间距等于横向图标间距。
+// 横向图标间距 = (itemW - icon) + 8（cell 两侧留白 + minimumInteritemSpacing）。
+// 隐藏文字时 cell 高 icon+4，纵向图标间距 = minimumLineSpacing + 4，
+// 所以 minimumLineSpacing = (itemW - icon) + 8 - 4。
+// 显示文字时 cell 高 icon+34（图标 + 顶部 2 + 间隔 4 + 文字 28，底边留白清零），
+// 纵向图标间距 = 34 + minimumLineSpacing，所以 minimumLineSpacing =
+// (itemW - icon) + 8 - 34，负数时取 0（行距不能为负）。
+// 390pt 宽：横向 30pt，行距 0，纵向 34pt，差 4pt；更宽时两者相等。
+// 只在值变了时才改并 invalidateLayout，viewDidLayoutSubviews 里每轮调也不会死循环。
 - (void)applyGridSpacing {
     UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.collectionView.collectionViewLayout;
     if (![layout isKindOfClass:UICollectionViewFlowLayout.class]) return;
+    CGFloat width = self.collectionView.bounds.size.width;
+    if (width <= 0) return; // 布局未完成，等 viewDidLayoutSubviews 再算
+    NSInteger columns = width >= 600 ? MAX(4, (NSInteger)(width / 110)) : 4;
+    CGFloat itemW = floor((width - 28 - (columns - 1) * 8) / columns);
+    CGFloat icon = MIN(62, itemW - 14);
     BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
-    CGFloat want = 10;
-    if (hide) {
-        CGFloat width = self.collectionView.bounds.size.width;
-        if (width <= 0) return; // 布局未完成，等 viewDidLayoutSubviews 再算
-        NSInteger columns = width >= 600 ? MAX(4, (NSInteger)(width / 110)) : 4;
-        CGFloat itemW = floor((width - 28 - (columns - 1) * 8) / columns);
-        CGFloat icon = MIN(62, itemW - 14);
-        want = (itemW - icon) + 8 - 4;
-    }
+    CGFloat want = hide ? (itemW - icon) + 8 - 4
+                        : MAX(0, (itemW - icon) + 8 - 34);
     if (fabs(layout.minimumLineSpacing - want) > 0.5) {
         layout.minimumLineSpacing = want;
         [layout invalidateLayout];
@@ -2441,13 +2592,15 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     [self.collectionView.collectionViewLayout invalidateLayout];
 }
 
-// 顶部「App」大标题显隐：用户偏好隐藏 || 去重隐藏（宿主大标题重复时）。
+// 顶部「App」大标题显隐：只由去重逻辑控制（宿主大标题重复时藏自带标题）。
+// 用户偏好「隐藏顶部标题」v1.1.6 起改管宿主导航栏居中的小「App」
+// （见 applyHostTitleVisibility），不再动这里。
 // 隐藏时行高留 20 不留 0：两按钮 centerY 锚在标题中心，按钮本身约 20pt
 // 高，行高 20 正好装下按钮；用 0 会让按钮向上溢出 bar 顶边。标题隐藏且
 // 搜索栏也隐藏时 bar 高 = 6+20+2+0 = 28，按钮不溢出。只在值真的变了时
 // 才改约束并 invalidateLayout，避免布局死循环。
 - (void)applyHeaderVisibility {
-    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideTitle] || self.hideOwnTitle;
+    BOOL hide = self.hideOwnTitle;
     CGFloat wantH = hide ? 20 : 34;
     if (self.titleLabel.hidden != hide || fabs(self.titleHeightC.constant - wantH) > 0.5) {
         self.titleLabel.hidden = hide;
@@ -2456,9 +2609,27 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     }
 }
 
+// 宿主导航栏顶部居中的「App」字样显隐：hostBar 传 nil 时自己从父链找导航栏。
+// v1.1.6 起菜单「隐藏顶部标题」管这里，不管区段头左边的大字；
+// text==@"App" 的标签都算（行内小标题和大标题），LC 可能重建导航栏，
+// 每轮布局都压一次。大字标题的长按回原列表手势不受影响。
+- (void)applyHostTitleVisibility:(UINavigationBar *)hostBar {
+    if (!hostBar) {
+        for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
+            if ([p isKindOfClass:UINavigationController.class]) {
+                hostBar = ((UINavigationController *)p).navigationBar;
+                break;
+            }
+        }
+    }
+    if (!hostBar) return;
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideTitle];
+    LGSetTitleLabelsHidden(hostBar, @"App", hide);
+}
+
 // 宿主导航栏右上角筛选按钮显隐：hostBar 传 nil 时自己从父链找导航栏。
 // 找到的按钮存 weak 引用复用；旧按钮已不在窗口上（导航栏被重建）时重新扫。
-// 只 hidden，不改导航栏其他东西。
+// 隐藏时把 ≡ 所在的药丸容器一起收窄（见 LGSetPillButtonCollapsed），不留空位。
 - (void)applyFilterButtonVisibility:(UINavigationBar *)hostBar {
     if (!hostBar) {
         for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
@@ -2476,7 +2647,35 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
         b = LGFindFilterButton(hostBar);
         self.filterButtonRef = b;
     }
-    if (b) b.hidden = hide;
+    if (b) {
+        b.hidden = hide;
+        LGSetPillButtonCollapsed(b, hide, YES); // 右药丸：右边缘不动
+    }
+}
+
+// 宿主导航栏左上角问号按钮显隐：默认隐藏（registerDefaults 注册 YES）。
+// 找到的按钮存 weak 引用复用；旧按钮已不在窗口上（导航栏被重建）时重新扫。
+// 隐藏时把 ? 所在的左药丸容器一起收窄（见 LGSetPillButtonCollapsed），不留空位。
+- (void)applyHelpButtonVisibility:(UINavigationBar *)hostBar {
+    if (!hostBar) {
+        for (UIViewController *p = self.parentViewController; p; p = p.parentViewController) {
+            if ([p isKindOfClass:UINavigationController.class]) {
+                hostBar = ((UINavigationController *)p).navigationBar;
+                break;
+            }
+        }
+    }
+    if (!hostBar) return;
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideHelpButton];
+    UIButton *b = self.helpButtonRef;
+    if (b && !b.window) b = nil; // 导航栏被重建、旧按钮已不在窗口上，重新扫
+    if (!b) {
+        b = LGFindHelpButton(hostBar);
+        self.helpButtonRef = b;
+    }
+    if (!b) return;
+    b.hidden = hide;
+    LGSetPillButtonCollapsed(b, hide, NO); // 左药丸：左边缘不动
 }
 
 // 计数条摆位：列表内容末尾之上 31pt（半个图标高，图标 62pt，用常量
@@ -2642,7 +2841,11 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
         CGFloat icon = MIN(62, itemW - 14);
         return CGSizeMake(itemW, icon + 4);
     }
-    return CGSizeMake(itemW, itemW + 30);
+    // 显示文字：cell 高 = 图标 + 顶部 2 + 间隔 4 + 文字 28，底边留白清零
+    // （原来 itemW+30 在 390pt 宽时底边多留 18pt，纵向图标间距 62pt
+    // 远大于横向 30pt）；行距由 applyGridSpacing 反推，纵向约等于横向。
+    CGFloat icon = MIN(62, itemW - 14);
+    return CGSizeMake(itemW, icon + 34);
 }
 
 - (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -2818,11 +3021,11 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
         [weakSelf applySearchBarVisibility];
     }]];
     // 隐藏顶部标题：单项开关，当前隐藏时前面打勾，再点恢复显示；
-    // 藏的是区段头里的大字「App」，不是宿主导航栏居中的小 App。
+    // 藏的是宿主导航栏顶部居中的小「App」，不是区段头左边的大字「App」。
     BOOL hideTitle = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideTitle];
     [ac addAction:[UIAlertAction actionWithTitle:hideTitle ? @"✓ 隐藏顶部标题" : @"隐藏顶部标题" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [[NSUserDefaults standardUserDefaults] setBool:!hideTitle forKey:LGPrefHideTitle];
-        [weakSelf applyHeaderVisibility];
+        [weakSelf applyHostTitleVisibility:nil];
     }]];
     // 隐藏筛选按钮：单项开关，当前隐藏时前面打勾，再点恢复显示；
     // 藏的是宿主导航栏右上角药丸里的 ≡ 按钮，立即在当前导航栏上应用一次。
@@ -2830,6 +3033,14 @@ static UIButton *LGFindFilterButton(UIView *hostBar) {
     [ac addAction:[UIAlertAction actionWithTitle:hideFilterButton ? @"✓ 隐藏筛选按钮" : @"隐藏筛选按钮" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [[NSUserDefaults standardUserDefaults] setBool:!hideFilterButton forKey:LGPrefHideFilterButton];
         [weakSelf applyFilterButtonVisibility:nil];
+    }]];
+    // 隐藏问号按钮：默认隐藏（registerDefaults 注册 YES），单项开关，当前隐藏时
+    // 前面打勾，再点恢复显示；藏的是宿主导航栏左药丸里的 ? 按钮，立即在当前
+    // 导航栏上应用一次。
+    BOOL hideHelpButton = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideHelpButton];
+    [ac addAction:[UIAlertAction actionWithTitle:hideHelpButton ? @"✓ 隐藏问号按钮" : @"隐藏问号按钮" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[NSUserDefaults standardUserDefaults] setBool:!hideHelpButton forKey:LGPrefHideHelpButton];
+        [weakSelf applyHelpButtonVisibility:nil];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"删除背景图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         LGRemoveWallpaper();
