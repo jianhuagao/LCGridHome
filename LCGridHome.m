@@ -1853,6 +1853,7 @@ static void LGRemoveWallpaper(void) {
 @property (nonatomic, strong) UIImageView *bgImageView;
 @property (nonatomic, strong) UIView *bgDimView;
 - (void)applyDim; // 定义在 applyWallpaperImage 之前，viewDidLoad 里先刷一次暗度
+- (void)applyGridSpacing; // 隐藏图标文字时把行距反推成等于横向图标间距
 @property (nonatomic, strong) UIButton *wallpaperButton;
 @property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
@@ -1968,10 +1969,10 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     title.userInteractionEnabled = YES;
     [title addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(titleLongPressed:)]];
 
-    // 首页背景图入口：标题栏右侧“背景”按钮（不占已有手势：标题长按
-    // 仍回原列表）。点开是操作表：选图 / 删除背景图 / 取消。
+    // 设置入口：标题栏右侧“设置”按钮（不占已有手势：标题长按
+    // 仍回原列表）。点开是操作表：背景图 / 字体颜色 / 隐藏文字 / 加深等。
     UIButton *wpButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [wpButton setTitle:@"背景" forState:UIControlStateNormal];
+    [wpButton setTitle:@"设置" forState:UIControlStateNormal];
     // 按钮颜色跟随字体颜色配置（黑/白），不再是系统蓝色；点按态也同色。
     [wpButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
     [wpButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
@@ -1982,11 +1983,11 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     self.wallpaperButton = wpButton;
 
     // 更新入口：原来顶部的白色横幅已去掉，改成标题栏里的「更新」按钮，
-    // 放在「背景」左侧、样式与「背景」一致；无更新时在 refreshUpdateUI
+    // 放在「设置」左侧、样式与「设置」一致；无更新时在 refreshUpdateUI
     // 里隐藏并把宽压成 0，不占位、不留空。点击走 updateButtonTapped。
     UIButton *updButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [updButton setTitle:@"更新" forState:UIControlStateNormal];
-    // 同「背景」按钮：颜色跟随字体颜色配置（黑/白），不再是系统蓝色。
+    // 同「设置」按钮：颜色跟随字体颜色配置（黑/白），不再是系统蓝色。
     [updButton setTitleColor:LGLabelColor() forState:UIControlStateNormal];
     [updButton setTitleColor:LGLabelColor() forState:UIControlStateHighlighted];
     updButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -2055,7 +2056,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
         self.titleHeightC,
         [self.wallpaperButton.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-14],
         [self.wallpaperButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [self.updateButton.trailingAnchor constraintEqualToAnchor:self.wallpaperButton.leadingAnchor constant:-8],
+        [self.updateButton.trailingAnchor constraintEqualToAnchor:self.wallpaperButton.leadingAnchor constant:-16],
         [self.updateButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
         [title.trailingAnchor constraintLessThanOrEqualToAnchor:self.updateButton.leadingAnchor constant:-8],
         [self.searchBar.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
@@ -2133,6 +2134,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self applyGridSpacing]; // 隐藏文字时行距跟横向图标间距走，旋转/分屏后重算
     // 背景图跟 self.view.bounds 走：viewDidLoad 时 bounds 未必已定，
     // 布局周期里再对齐一次，旋转/分屏后也保持整屏。
     if (self.bgImageView) self.bgImageView.frame = self.view.bounds;
@@ -2320,6 +2322,32 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     [self updateCounter];
 }
 
+// 网格行距：显示文字时行距固定 14pt；隐藏文字时把行距反推成
+// 纵向图标间距等于横向图标间距。横向图标间距 = (itemW - icon) + 8
+// （cell 两侧留白 + minimumInteritemSpacing）；纵向图标间距 =
+// minimumLineSpacing + 4（隐藏时 cell 高 icon+4，图标上下各留 2pt，
+// 图标底边到 cell 底 2pt + 下一行图标顶边到 cell 顶 2pt）。
+// 所以 minimumLineSpacing = (itemW - icon) + 8 - 4。只在值变了时
+// 才改并 invalidateLayout，viewDidLayoutSubviews 里每轮调也不会死循环。
+- (void)applyGridSpacing {
+    UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.collectionView.collectionViewLayout;
+    if (![layout isKindOfClass:UICollectionViewFlowLayout.class]) return;
+    BOOL hide = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
+    CGFloat want = 14;
+    if (hide) {
+        CGFloat width = self.collectionView.bounds.size.width;
+        if (width <= 0) return; // 布局未完成，等 viewDidLayoutSubviews 再算
+        NSInteger columns = width >= 600 ? MAX(4, (NSInteger)(width / 110)) : 4;
+        CGFloat itemW = floor((width - 28 - (columns - 1) * 8) / columns);
+        CGFloat icon = MIN(62, itemW - 14);
+        want = (itemW - icon) + 8 - 4;
+    }
+    if (fabs(layout.minimumLineSpacing - want) > 0.5) {
+        layout.minimumLineSpacing = want;
+        [layout invalidateLayout];
+    }
+}
+
 // 计数条摆位：列表内容末尾之上 31pt（半个图标高，图标 62pt，用常量
 // 31，不在运行时取图标高度），随内容一起滚动；底部留白区（sectionInset
 // bottom 55）保证它与最后一行之间仍是原来的 24pt 间距。
@@ -2436,8 +2464,8 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     NSDictionary *app = self.shown[indexPath.item];
     cell.nameLabel.text = app[@"title"];
     cell.nameLabel.textColor = LGLabelColor();
-    // 隐藏图标文字：只把文字隐藏，nameLabel 的 frame、item 尺寸和行列
-    // 间距都不动，隐藏后图标上下左右间距与原来完全一致、视觉对齐。
+    // 隐藏图标文字：只把文字隐藏；cell 高度和行距由 sizeForItemAtIndexPath
+    // 与 applyGridSpacing 同步缩减，纵向图标间距等于横向图标间距。
     cell.nameLabel.hidden = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
     BOOL launchable = LGFlag(app[@"launchable"]);
     cell.iconView.alpha = launchable ? 1.0 : 0.5;
@@ -2476,6 +2504,13 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
     CGFloat width = cv.bounds.size.width;
     NSInteger columns = width >= 600 ? MAX(4, (NSInteger)(width / 110)) : 4;
     CGFloat itemW = floor((width - 28 - (columns - 1) * 8) / columns);
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels]) {
+        // 隐藏图标文字：cell 只留图标 + 上下各 2pt（图标 62pt 时高 66pt），
+        // 文字位（28pt 高 + 4pt 间隔）全部去掉；行距由 applyGridSpacing 反推，
+        // 让纵向图标间距等于横向图标间距。
+        CGFloat icon = MIN(62, itemW - 14);
+        return CGSizeMake(itemW, icon + 4);
+    }
     return CGSizeMake(itemW, itemW + 30);
 }
 
@@ -2588,7 +2623,7 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
 
 // 图标文字颜色选择后立即生效：区段头「App」大标题 + 所有图标名
 // （cellForItemAtIndexPath 里按同一偏好刷色，reloadData 即全刷）。
-// 「更新」「背景」两个按钮和底部计数条也跟随这个颜色（计数带 0.8 透明度）。
+// 「更新」「设置」两个按钮和底部计数条也跟随这个颜色（计数带 0.8 透明度）。
 // 宿主导航栏里的「App」在下一次布局周期里由 viewDidLayoutSubviews 补刷。
 - (void)applyLabelColor {
     self.titleLabel.textColor = LGLabelColor();
@@ -2630,15 +2665,12 @@ static void LGApplyColorToTitleLabels(UIView *root, NSString *text, UIColor *col
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefLabelWhite];
         [weakSelf applyLabelColor];
     }]];
-    // 隐藏图标文字：当前选中的一项前面打勾，选后立即生效，不用重启；
-    // 只隐藏文字不收起占位，图标间距与原来完全一致。
+    // 隐藏图标文字：单项开关，当前隐藏时前面打勾，再点恢复显示；
+    // 隐藏时 cell 变矮、行距反推成等于横向图标间距（见 applyGridSpacing）。
     BOOL hideLabels = [[NSUserDefaults standardUserDefaults] boolForKey:LGPrefHideIconLabels];
     [ac addAction:[UIAlertAction actionWithTitle:hideLabels ? @"✓ 隐藏图标文字" : @"隐藏图标文字" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:LGPrefHideIconLabels];
-        [weakSelf.collectionView reloadData];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:hideLabels ? @"显示图标文字" : @"✓ 显示图标文字" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefHideIconLabels];
+        [[NSUserDefaults standardUserDefaults] setBool:!hideLabels forKey:LGPrefHideIconLabels];
+        [weakSelf applyGridSpacing];
         [weakSelf.collectionView reloadData];
     }]];
     // 背景加深：单项开关，当前开启时前面打勾，再点取消加深。
