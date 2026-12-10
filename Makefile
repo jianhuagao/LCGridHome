@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = LCGridHome
 LCGridHome_FILES = LCGridHome.m
-LCGridHome_FRAMEWORKS = UIKit Foundation LocalAuthentication QuartzCore CoreGraphics CoreFoundation
+LCGridHome_FRAMEWORKS = UIKit Foundation LocalAuthentication QuartzCore CoreGraphics CoreFoundation PhotosUI
 LCGridHome_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 
 include $(THEOS_MAKE_PATH)/tweak.mk

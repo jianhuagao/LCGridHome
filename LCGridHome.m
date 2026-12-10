@@ -52,10 +52,18 @@
 //     &container-folder-name=<容器UUID>
 //
 // 纯 Objective-C + 运行时调用，无 Logos 依赖，theos 或 Xcode 均可编译。
+//
+// 首页背景图（本地上传、固定整屏）：标题栏点「背景」用系统选图器
+//   （PHPicker）选一张本地图片，存 LC 私有 Documents/LCGridHome/
+//   wallpaper.jpg；背景图是网格根视图的第 0 个子视图，与
+//   collectionView 平级、不跟图标滚动，铺满从顶部 App 标题到最底部
+//   的整屏区域，上面盖一层黑色 0.3 遮罩保证文字可读。删除背景图即
+//   删文件并恢复默认系统底色。
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <PhotosUI/PhotosUI.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -1710,7 +1718,84 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden);
 }
 @end
 
-@interface LGGridViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDelegateFlowLayout, UISearchBarDelegate>
+
+#pragma mark - 首页背景图（固定整屏、本地上传）
+//
+// 做法：背景图是 LGGrid.view 的第 0 个子视图（在 collectionView 之下），
+// 与 collectionView 平级而不是它的子视图，所以图标滚动时它固定不动；
+// frame 跟 self.view.bounds 走，铺满整个网格区域（从顶部“App”标题区
+// 到最底部），contentMode 为 ScaleAspectFill。
+// 选图用 PHPickerViewController（iOS 14+，系统进程内选图，不需要完整
+// 相册权限；本仓库无 Info.plist，UIImagePickerController 此路不通）。
+// 图片存 Documents/LCGridHome/wallpaper.jpg（持久化，不放 Caches，
+// 也不放 Documents/Tweaks 根目录——那里所有 dylib 都会被 LC 加载）。
+// 保存前在后台线程下采样到屏幕尺寸并强制解码，照抄 LGIconForApp 的
+// 做法，否则 12MP 原图主线程解码会卡滚动。
+
+static NSString *const LGPrefWallpaperEnabled = @"LCGridHomeWallpaperEnabled";
+
+static NSString *LGWallpaperDir(BOOL create) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return nil;
+    NSString *dir = [docs stringByAppendingPathComponent:@"LCGridHome"];
+    if (create) [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *LGWallpaperPath(void) {
+    NSString *dir = LGWallpaperDir(NO);
+    return dir.length ? [dir stringByAppendingPathComponent:@"wallpaper.jpg"] : nil;
+}
+
+// 未设置或文件不存在时返回 nil，调用方 fallback 系统底色，绝不抛异常。
+static UIImage *LGWallpaperImage(void) {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:LGPrefWallpaperEnabled]) return nil;
+    NSString *path = LGWallpaperPath();
+    if (!path.length) return nil;
+    UIImage *image = [UIImage imageWithContentsOfFile:path];
+    return [image isKindOfClass:UIImage.class] ? image : nil;
+}
+
+// 按屏幕尺寸做 AspectFill 下采样（点为单位，renderer 按屏幕 scale
+// 出图）：原图多大都只留一张屏幕大小的图，解码后约 390×844×3×4 ≈ 4MB。
+static UIImage *LGDownsampleWallpaperImage(UIImage *image) {
+    if (!image) return nil;
+    CGSize target = UIScreen.mainScreen.bounds.size;
+    if (target.width < 1 || target.height < 1) target = CGSizeMake(390, 844);
+    CGFloat scale = MAX(target.width / image.size.width, target.height / image.size.height);
+    if (!(scale > 0)) return image;
+    CGSize drawSize = CGSizeMake(image.size.width * scale, image.size.height * scale);
+    CGRect drawRect = CGRectMake((target.width - drawSize.width) / 2, (target.height - drawSize.height) / 2, drawSize.width, drawSize.height);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target];
+    UIImage *raw = image;
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [raw drawInRect:drawRect];
+    }];
+}
+
+// 后台下采样 + 写盘，完成后在主队列回调；失败只返回 NO，不抛异常。
+static void LGSaveWallpaperImage(UIImage *image, void (^done)(BOOL ok)) {
+    if (!image) { if (done) done(NO); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *small = LGDownsampleWallpaperImage(image);
+        NSData *data = small ? [small jpegDataWithCompressionQuality:0.85] : nil;
+        BOOL ok = NO;
+        NSString *dir = LGWallpaperDir(YES);
+        if (data.length && dir.length) {
+            ok = [data writeToFile:[dir stringByAppendingPathComponent:@"wallpaper.jpg"] atomically:YES];
+        }
+        if (ok) [[NSUserDefaults standardUserDefaults] setBool:YES forKey:LGPrefWallpaperEnabled];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(ok); });
+    });
+}
+
+static void LGRemoveWallpaper(void) {
+    NSString *path = LGWallpaperPath();
+    if (path.length) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:LGPrefWallpaperEnabled];
+}
+
+@interface LGGridViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDelegateFlowLayout, UISearchBarDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) NSArray<NSDictionary *> *apps;
@@ -1728,6 +1813,9 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden);
 @property (nonatomic, assign) BOOL hideOwnTitle;
 @property (nonatomic, weak) UILabel *hostTitleLabel;
 @property (nonatomic, strong) UILabel *counterLabel;
+@property (nonatomic, strong) UIImageView *bgImageView;
+@property (nonatomic, strong) UIView *bgDimView;
+@property (nonatomic, strong) UIButton *wallpaperButton;
 @property (nonatomic, assign) BOOL hiddenUnlocked;
 @end
 
@@ -1792,6 +1880,23 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     if (@available(iOS 13.0, *)) self.view.backgroundColor = UIColor.systemBackgroundColor;
     else self.view.backgroundColor = UIColor.whiteColor;
 
+    // 首页背景图：固定整屏，不跟图标滚动。先于 collectionView 创建，
+    // 插在 self.view 第 0 层，图标/文字/点击都在它上面；未设置或加载
+    // 失败时 image 为 nil，遮罩隐藏，露出系统底色兜底。
+    self.bgImageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    self.bgImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.bgImageView.contentMode = UIViewContentModeScaleAspectFill;
+    self.bgImageView.clipsToBounds = YES;
+    self.bgImageView.userInteractionEnabled = NO;
+    self.bgImageView.image = LGWallpaperImage();
+    [self.view addSubview:self.bgImageView];
+    self.bgDimView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.bgDimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.bgDimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.3];
+    self.bgDimView.userInteractionEnabled = NO;
+    self.bgDimView.hidden = (self.bgImageView.image == nil);
+    [self.view addSubview:self.bgDimView];
+
     UIView *bar = [[UIView alloc] init];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     self.bar = bar;
@@ -1810,6 +1915,16 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     // 菜单里不再有这一项）
     title.userInteractionEnabled = YES;
     [title addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(titleLongPressed:)]];
+
+    // 首页背景图入口：标题栏右侧“背景”按钮（不占已有手势：标题长按
+    // 仍回原列表）。点开是操作表：选图 / 删除背景图 / 取消。
+    UIButton *wpButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [wpButton setTitle:@"背景" forState:UIControlStateNormal];
+    wpButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    wpButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [wpButton addTarget:self action:@selector(wallpaperButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:wpButton];
+    self.wallpaperButton = wpButton;
 
     self.searchBar = [[UISearchBar alloc] init];
     self.searchBar.placeholder = @"搜索";
@@ -1865,7 +1980,7 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
     self.counterLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.counterLabel.textColor = UIColor.secondaryLabelColor;
     self.counterLabel.textAlignment = NSTextAlignmentCenter;
-    self.counterLabel.backgroundColor = self.view.backgroundColor;
+    self.counterLabel.backgroundColor = UIColor.clearColor; // 背景图整屏时不留实色带
     self.counterLabel.userInteractionEnabled = YES;
     [self.collectionView addSubview:self.counterLabel];
     UITapGestureRecognizer *counterTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(counterTapped)];
@@ -1881,6 +1996,9 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         [title.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:18],
         [title.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
         self.titleHeightC,
+        [self.wallpaperButton.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-14],
+        [self.wallpaperButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [title.trailingAnchor constraintLessThanOrEqualToAnchor:self.wallpaperButton.leadingAnchor constant:-8],
         [self.searchBar.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
         [self.searchBar.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
         [self.searchBar.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
@@ -1969,6 +2087,10 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // 背景图跟 self.view.bounds 走：viewDidLoad 时 bounds 未必已定，
+    // 布局周期里再对齐一次，旋转/分屏后也保持整屏。
+    if (self.bgImageView) self.bgImageView.frame = self.view.bounds;
+    if (self.bgDimView) self.bgDimView.frame = self.view.bounds;
     // 顶部给 LC 自己的导航栏让位：网格嵌在导航内容层里，导航栏（顶部
     // 菜单）在外层显示，我的顶栏从导航栏下沿开始排。
     CGFloat navBottom = 0;
@@ -2407,6 +2529,62 @@ static UILabel *LGFindTitleLabel(UIView *root, NSString *text) {
         actionProvider:^UIMenu * _Nullable(NSArray<UIMenuElement *> * _Nonnull suggestedActions) {
             return [weakSelf fallbackMenuForApp:app];
         }];
+}
+
+// 首页背景图：换图只替换 bgImageView.image，不重建视图；viewDidLoad
+// 加载一次，reloadApps 不重复加载（LGGrid 是静态单例）。
+- (void)applyWallpaperImage:(UIImage *)image {
+    self.bgImageView.image = image;
+    self.bgDimView.hidden = (image == nil);
+}
+
+- (void)wallpaperButtonTapped {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"首页背景图" message:@"选一张本地图片做整屏背景，图片固定不动、不会跟图标滚动。" preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"选择图片" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [weakSelf presentWallpaperPicker]; }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"删除背景图" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        LGRemoveWallpaper();
+        [weakSelf applyWallpaperImage:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController) {
+        ac.popoverPresentationController.sourceView = self.wallpaperButton ?: self.view;
+        ac.popoverPresentationController.sourceRect = self.wallpaperButton ? self.wallpaperButton.bounds : CGRectMake(0, 0, 1, 1);
+    }
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentWallpaperPicker {
+    if (@available(iOS 14, *)) {
+        PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+        config.selectionLimit = 1;
+        config.filter = [PHPickerFilter imagesFilter];
+        PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+    } else {
+        LGShowAlert(self, @"需要 iOS 14 或更高版本", @"选本地图片做背景图需要 iOS 14 以上的系统选图器。");
+    }
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+    NSItemProvider *provider = result.itemProvider;
+    if (![provider canLoadObjectOfClass:UIImage.class]) return;
+    __weak typeof(self) weakSelf = self;
+    [provider loadObjectOfClass:UIImage.class completionHandler:^(__kindof id<NSItemProviderReading> _Nullable item, NSError * _Nullable error) {
+        UIImage *image = [item isKindOfClass:UIImage.class] ? (UIImage *)item : nil;
+        if (!image) {
+            dispatch_async(dispatch_get_main_queue(), ^{ LGShowAlert(weakSelf, @"选图失败", @"没能读取这张图片，请换一张再试。"); });
+            return;
+        }
+        LGSaveWallpaperImage(image, ^(BOOL ok) {
+            if (!ok) { LGShowAlert(weakSelf, @"保存失败", @"背景图没能存下来，请检查存储空间后重试。"); return; }
+            [weakSelf applyWallpaperImage:LGWallpaperImage()];
+        });
+    }];
 }
 
 @end
