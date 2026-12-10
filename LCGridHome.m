@@ -612,13 +612,30 @@ static UIImage *LGIconForApp(NSDictionary *app) {
     if (image) {
         // 缩到展示尺寸（62pt @3x）并在后台强制解码再缓存：原始 AppIcon 常有
         // 1024px，不处理的话贴图时在主线程解码，图标会逐个弹出、滚动也卡。
+        // 白圈成因（真机已证实）：LC 的 iconIsDarkIcon: / AppIcon PNG 返回的
+        // 是方形图，图标本体是内嵌的圆角矩形，四周带一圈白色底；上一轮只把
+        // _iconView.backgroundColor 改成透明没用，因为白在图片像素里，不在
+        // 底色上。且图片本体的圆角半径与 _iconView 的 0.225 裁剪对不上，角上
+        // 的白露得最多。所以在这里重绘时一次处理掉：
+        // ① 用与 cell 相同的圆角（边长 * 0.225）画遮罩并 clip，遮罩外保持透明，
+        //    与 _iconView.layer.cornerRadius = icon * 0.225 完全对齐；
+        // ② 原图按 1.10 倍放大居中画（overscan，四边各裁掉约 4.5%，62pt 图标
+        //    上约 2.8pt），把图片边缘那圈白底裁掉，图标本体贴到视图边缘。
+        //    对本身已满幅的图标，这只是裁掉边缘约 4.5% 的画面，图标主体不受影响。
         CGFloat maxDim = 186;
         CGFloat scale = MIN(1.0, maxDim / MAX(image.size.width, image.size.height));
         CGSize size = CGSizeMake(MAX(1, floor(image.size.width * scale)), MAX(1, floor(image.size.height * scale)));
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+        format.opaque = NO; // 遮罩外的角必须保持透明，不能填白/填黑
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
         UIImage *raw = image;
         image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [raw drawInRect:CGRectMake(0, 0, size.width, size.height)];
+            CGFloat radius = MIN(size.width, size.height) * 0.225;
+            UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size.width, size.height) cornerRadius:radius];
+            [path addClip];
+            CGFloat overscan = 1.10;
+            CGSize drawSize = CGSizeMake(size.width * overscan, size.height * overscan);
+            [raw drawInRect:CGRectMake((size.width - drawSize.width) / 2, (size.height - drawSize.height) / 2, drawSize.width, drawSize.height)];
         }];
         [LGIconCache() setObject:image forKey:cacheKey];
     }
@@ -1571,10 +1588,10 @@ static UIView *LGMakeBadgeView(NSString *symbol, NSString *text, NSString *named
     _iconView = [[UIImageView alloc] init];
     _iconView.contentMode = UIViewContentModeScaleAspectFill;
     _iconView.clipsToBounds = YES;
-    // 底色改透明：LC 给的图标图片边缘带透明边，之前这里的
-    // secondarySystemBackgroundColor 会从透明边透出来，在每个图标外
-    // 围出一圈白色圆角框；透明后图标直接贴在背景图上，圆角、角标、
-    // 大小和间距都不动。
+    // 底色保持透明：上一轮以为白圈是这里的 secondarySystemBackgroundColor
+    // 从图标透明边透出来的，真机证明不是——白在图片像素里（见 LGIconForApp
+    // 的重绘：图标本体是内嵌圆角矩形，四周带白底），白边已在重绘时用圆角遮罩
+    // + 1.10 倍放大裁掉；这里只负责不垫底色，圆角、角标、大小和间距都不动。
     _iconView.backgroundColor = UIColor.clearColor;
     [self.contentView addSubview:_iconView];
     _nameLabel = [[UILabel alloc] init];
