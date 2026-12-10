@@ -1778,7 +1778,7 @@ static void LGSaveWallpaperImage(UIImage *image, void (^done)(BOOL ok)) {
     if (!image) { if (done) done(NO); return; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *small = LGDownsampleWallpaperImage(image);
-        NSData *data = small ? [small jpegDataWithCompressionQuality:0.85] : nil;
+        NSData *data = small ? UIImageJPEGRepresentation(small, 0.85) : nil;
         BOOL ok = NO;
         NSString *dir = LGWallpaperDir(YES);
         if (data.length && dir.length) {
