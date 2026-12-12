@@ -3309,7 +3309,7 @@ static void LGReshowGrid(NSSet *now) {
 // 网格又有自己的，两个同屏就是重复（从别的标签页切回来时 SwiftUI 会
 // 把原搜索栏重新装上，实测出现双搜索栏）。网格显示期间把原搜索控制器
 // 从 navigationItem 上摘掉暂存，网格让路/切回原列表时原样装回；切标签
-// 回来被 SwiftUI 重装的，监视 tick 会在 0.35 秒内再次摘掉。
+// 回来被 SwiftUI 重装的，监视 tick 会在 0.2 秒内再次摘掉。
 // iOS 17 上光摘控制器不够：界面重现（启动、从后台切回）时 SwiftUI 先
 // 把搜索栏装回来，摘除要等下一轮 tick，中间闪出双搜索栏（录屏实证，
 // 约 0.3 秒）。故再加视图层兜底：网格所在导航栏里出现的可见搜索栏
@@ -3388,7 +3388,7 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden) {
 // 已装 App 指纹：两个 Applications 根目录下每个 .app 条目名 + 其
 // LCAppInfo.plist 修改时间。在别处（原列表、设置页、借用菜单）安装、
 // 卸载或原地更新 App，指纹都会变，监视 tick 据此自动刷新网格，不必
-// 等用户下拉。读目录 + stat 开销很小，0.35 秒一轮无压力。
+// 等用户下拉。读目录 + stat 开销很小，0.2 秒一轮无压力。
 static NSString *LGAppsFingerprint(void) {
     const char *raw = getenv("LC_HOME_PATH");
     NSString *home = (raw && raw[0]) ? [NSString stringWithUTF8String:raw] : nil;
@@ -3491,7 +3491,16 @@ static void LGWatchTick(void) {
             LGSubtreeSnapshot = now;
         }
     } else if (LGAutoHidden) {
-        if (LGYieldCleared()) {
+        // v67：回 App 列表立刻还网格，不等让路控制器滑出——pop 动画
+        // 一开始栈顶就已回到网格父级，这时还网格能跟着返回动画一起
+        // 露出来；等 LGYieldCleared 或两轮干净才还，原列表会先闪一下
+        // 再跳回网格（lian 2026-12-10 23:30）。
+        UINavigationController *backNav = nil;
+        for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
+            if ([p isKindOfClass:UINavigationController.class]) { backNav = (UINavigationController *)p; break; }
+        if (backNav && backNav.topViewController == LGGrid.parentViewController) {
+            LGReshowGrid(now);
+        } else if (LGYieldCleared()) {
             LGReshowGrid(now);
         } else if (lcUI) {
             LGClearStreak = 0;
@@ -3499,10 +3508,18 @@ static void LGWatchTick(void) {
             LGReshowGrid(now);
         }
     }
+    // v66：诊断只在用户正看着 App 列表时才弹——切到设置等页时网格被
+    // 藏起是正常的（设置页推进同一导航栈、是网格父级的兄弟），这时弹
+    // 诊断是误报（lian 2026-12-10 23:19 点设置触发）。只在 App 列表
+    // 是栈顶时，才算「该显示却被藏起」。
+    UINavigationController *diagNav = nil;
+    for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
+        if ([p isKindOfClass:UINavigationController.class]) { diagNav = (UINavigationController *)p; break; }
+    BOOL onAppList = diagNav && diagNav.topViewController == LGGrid.parentViewController;
     // v47 一次性诊断：自动显示明明开着、启动 6 秒后网格仍被监视器藏着
     // 时弹一次，把现场（父级/导航/让路原因）打出来，截图回传一次定因
     if (!LGGridDiagShown && LGDidAutoPresent && LGGrid.view.hidden && LGAutoHidden
-        && LGGridDiagBase > 0 && nowT - LGGridDiagBase > 6) {
+        && LGGridDiagBase > 0 && nowT - LGGridDiagBase > 6 && onAppList) {
         LGGridDiagShown = YES;
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         BOOL autoShow = [d objectForKey:LGPrefAutoShow] ? [d boolForKey:LGPrefAutoShow] : YES;
@@ -3512,9 +3529,7 @@ static void LGWatchTick(void) {
                 UIViewController *vc = (UIViewController *)[LGYieldVCs pointerAtIndex:i];
                 if (vc) [ys appendFormat:@"%@ ", NSStringFromClass(vc.class)];
             }
-            UINavigationController *nav = nil;
-            for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
-                if ([p isKindOfClass:UINavigationController.class]) { nav = (UINavigationController *)p; break; }
+            UINavigationController *nav = diagNav;
             UIViewController *top = LGTopViewController();
             if (top) LGShowAlert(top, @"LCGridHome 网格诊断",
                 [NSString stringWithFormat:@"自动显示：开\n网格：被监视器藏起\n父级：%@\n导航：%@\n让路原因：%@\n请截图发我。",
@@ -3527,7 +3542,7 @@ static void LGWatchTick(void) {
 
 static void LGStartWatcher(void) {
     if (LGWatchTimer) return;
-    LGWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *t) { LGWatchTick(); }];
+    LGWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) { LGWatchTick(); }];
 }
 
 static UIViewController *LGTopViewController(void) {
@@ -3556,8 +3571,9 @@ static void LGPresentGrid(void) {
 
 static void LGInstallFloatButton(void) {
     if (LGFloatButton && LGFloatButton.window) return;
-    UIViewController *top = LGTopViewController();
-    UIWindow *window = top.view.window;
+    // v65：悬浮按钮只属于 LC 主窗口——别用 LGTopViewController() 的
+    // 窗口，微珠设置打开时它才是 key window，按钮会落进人家的窗口。
+    UIWindow *window = LGHostWindow();
     if (!window) return;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     btn.frame = CGRectMake(window.bounds.size.width - 60, window.bounds.size.height * 0.55, 46, 46);
@@ -3916,7 +3932,8 @@ static void LGSrcFetchItem(NSMutableDictionary *item, BOOL force) {
     NSURL *url = item[@"url"];
     if ([item[@"loading"] boolValue]) return;
     NSTimeInterval last = [item[@"fetchedAt"] doubleValue];
-    if (!force && last > 0 && NSDate.timeIntervalSinceReferenceDate - last < 120
+    // v62：fetchedAt 统一按 timeIntervalSince1970 存（与缓存加载与显示一致）
+    if (!force && last > 0 && [[NSDate date] timeIntervalSince1970] - last < 120
         && item[@"source"] != NSNull.null) return;
     item[@"loading"] = @YES;
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
@@ -3931,7 +3948,9 @@ static void LGSrcFetchItem(NSMutableDictionary *item, BOOL force) {
                     LGWriteSourceCache(url, data);
                     item[@"source"] = src;
                     item[@"error"] = @"";
-                    item[@"fetchedAt"] = @(NSDate.timeIntervalSinceReferenceDate);
+                    // v62：这里之前错写成 timeIntervalSinceReferenceDate（2001 纪元），
+                    // 显示按 1970 纪元读，差了 31 年，刚抓完的源全显示成 1995/12/10
+                    item[@"fetchedAt"] = @([[NSDate date] timeIntervalSince1970]);
                 } else if (item[@"source"] == NSNull.null) {
                     item[@"error"] = h ? [NSString stringWithFormat:@"HTTP %ld", (long)h.statusCode]
                                        : (err.localizedDescription ?: @"加载失败");
@@ -3959,12 +3978,16 @@ static NSDictionary<NSString *, NSString *> *LGInstalledVersions(void) {
 }
 
 static void LGRefreshInstallButtons(void);
-// v58：安装进行中的集合（bundle → 开始时间戳）。点「免费/更新」后按钮
-// 变「下载中」+ 转圈；装好（已装版本出现）或 10 分钟超时后由源 tick
-// 刷新回正常态。真实百分比拿不到——LC 的下载进度在 SwiftUI 的
+static UITabBar *LGFindTabBar(void);
+// v58：安装进行中的集合（bundle → 记录）。点「免费/更新」后按钮
+// 变「下载中」+ 转圈；装好或 10 分钟超时后由源 tick 刷新回正常态。
+// v61：记录里除了开始时间戳，还存目标版本号——「更新」时 App 本来
+// 就已装，只看「已装版本出现」会让 tick 在 0.1 秒后立刻把「下载中」
+// 摘掉（已装版本从一开始就存在）。完成判定改成「已装版本 ≥ 目标版本」。
+// 真实百分比拿不到——LC 的下载进度在 SwiftUI 的
 // DownloadHelper / installProgressPercentage 里，插件够不到；
 // 要看精确百分比可切到 App 标签页，LC 导航栏自带进度条。
-static NSMutableDictionary<NSString *, NSNumber *> *LGInstallingApps(void) {
+static NSMutableDictionary<NSString *, NSDictionary *> *LGInstallingApps(void) {
     static NSMutableDictionary *d;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
@@ -3974,14 +3997,53 @@ static BOOL LGIsInstalling(NSString *bundle) {
     return bundle.length && LGInstallingApps()[bundle] != nil;
 }
 
+// v63：切到 App 标签页（复刻 LC 原源页 install(app:) 先切页再发通知的做法）。
+// DataManager/SharedModel/selectedTab 是纯 Swift 类型，ObjC 够不到，只能
+// 走标签栏。v64 修正：直接改 tabBar.selectedItem 会抛
+// “Directly modifying a tab bar managed by a tab bar controller is not allowed”
+// （v63 闪退实证）——这只 tabBar 归 UITabBarController 管，必须经控制器
+// 切 selectedIndex；只有 delegate 不是控制器时才改 selectedItem + 调
+// didSelectItem（等同用户点了一次 App）。
+static void LGSwitchToAppsTab(void) {
+    UITabBar *bar = LGFindTabBar();
+    if (!bar || !bar.items.count) return;
+    UITabBarItem *appItem = nil;
+    for (UITabBarItem *it in bar.items) {
+        if ([(it.title ?: @"").lowercaseString isEqualToString:@"app"]) { appItem = it; break; }
+    }
+    if (!appItem && bar.items.count >= 2) appItem = bar.items[1]; // LC 固定顺序：源/App/模块/设置
+    if (!appItem || bar.selectedItem == appItem) return;
+    NSUInteger idx = [bar.items indexOfObject:appItem];
+    if (idx == NSNotFound) return;
+    id del = bar.delegate;
+    if ([del isKindOfClass:UITabBarController.class]) {
+        ((UITabBarController *)del).selectedIndex = idx;
+        return;
+    }
+    bar.selectedItem = appItem;
+    if (del && [del respondsToSelector:@selector(tabBar:didSelectItem:)]) {
+        [del tabBar:bar didSelectItem:appItem];
+    }
+}
+
 // 与 LC 源页点安装完全相同的一步；装好后指纹变化会让网格自动重扫，
 // 本界面的按钮状态在 viewWillAppear 时按最新已装版本刷新。
 static void LGInstallSourceApp(NSDictionary *app) {
     NSURL *url = [NSURL URLWithString:LGString(app[@"downloadURL"])];
     if (!url) return;
     NSString *bid = LGString(app[@"bundle"]);
-    if (bid.length) LGInstallingApps()[bid] = @([[NSDate date] timeIntervalSince1970]);
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification" object:@{ @"url": url }];
+    if (bid.length) LGInstallingApps()[bid] = @{ @"started": @([[NSDate date] timeIntervalSince1970]), @"version": LGString(app[@"version"]) };
+    // v63：同包名 App 已装时，先切到 App 标签页，0.5 秒后再发
+    // InstallAppNotification——照 LC 原源页 install(app:) 的做法。LC 的
+    // 替换确认弹窗是挂在 App 列表（LCAppListView）的 SwiftUI alert，源
+    // 标签页不切过去它弹不出来，安装会卡在等用户选择、源界面只剩
+    // 「下载中」一直转。原先 LC 源页就是这么做的（切 App 页再发通知），
+    // 所以原先的源界面有这个弹窗。新装（同包名未装）不用弹窗，不切页。
+    BOOL needChoice = bid.length && LGInstalledVersions()[bid] != nil;
+    if (needChoice) LGSwitchToAppsTab();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(needChoice ? 0.5 : 0) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification" object:@{ @"url": url }];
+    });
     // 点下去这一页立刻刷成「下载中」，不用等 0.1 秒 tick
     LGRefreshInstallButtons();
 }
@@ -5735,8 +5797,13 @@ static BOOL LGOnSourcesTab(UITabBar *bar) {
 }
 
 static BOOL LGMountSourceOverlay(void) {
-    UIWindow *w = LGKeyWindow();
-    if (!w.rootViewController) return NO;
+    // v65：只挂 LC 主窗口，绝不能用 LGKeyWindow()——微珠设置是自己
+    // 的 UIWindow（level +90、根是它自己的导航控制器），打开它时它
+    // 才是 key window；v64 之前源 tick 每 0.1 秒把 LGSrcNav（一个导航
+    // 控制器）挂进微珠的导航控制器里，父级导航栏被顶掉，二级界面的
+    // 返回键和标题一起丢失。LGHostWindow() 只认根子树带标签栏的 LC
+    // 主窗口，别的窗口永远不会被当成挂载点。
+    UIWindow *w = LGHostWindow();
     // v55：按原生架构，覆盖层直接挂在窗口的根控制器（托管 LCTabView
     // 的 UIHostingController）下面——它的安全区是对的（54），导航栏
     // 自然落在状态栏下方。之前找的那个 UITabBarController 是
@@ -5818,8 +5885,8 @@ static void LGRefreshInstallButtons(void) {
 static void LGSourceTick(void) {
     if (!LGIsHostUI()) return;
     if (!LGSrcTimer) {
-        // v57：源覆盖层改 0.1 秒快轮询——原来靠 0.35 秒的监视 tick，
-        // 点源标签页后原界面要闪最多 0.35 秒才被盖住。
+        // v57：源覆盖层改 0.1 秒快轮询——原来靠 0.2 秒的监视 tick，
+        // 点源标签页后原界面要闪最多 0.2 秒才被盖住。
         LGSrcTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { LGSourceTick(); }];
     }
     if (LGSrcInTick) return;
@@ -5860,13 +5927,19 @@ static void LGSourceTick(void) {
         }
         if (LGSrcList && LGSrcOverlayShown && LGSrcSyncWithDefaults()) [LGSrcList.tableView reloadData];
         // v58：安装完成/超时后刷新按钮（下载中 → 已安装 / 回到免费）
+        // v61：完成按「已装版本 ≥ 目标版本」判，不能只看「已装版本出现」——
+        // 「更新」时 App 本来就已装，旧判定会在 0.1 秒后立刻摘掉「下载中」。
         if (LGInstallingApps().count) {
             NSDictionary *inst = LGInstalledVersions();
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
             BOOL changed = NO;
             for (NSString *bid in [LGInstallingApps().allKeys copy]) {
-                NSTimeInterval started = [LGInstallingApps()[bid] doubleValue];
-                if (inst[bid] || now - started > 600) { [LGInstallingApps() removeObjectForKey:bid]; changed = YES; }
+                NSDictionary *rec = LGInstallingApps()[bid];
+                NSTimeInterval started = [rec[@"started"] doubleValue];
+                NSString *target = LGString(rec[@"version"]);
+                NSString *cur = LGString(inst[bid]);
+                BOOL done = (cur.length && (!target.length || LGCompareVersion(cur, target) != NSOrderedAscending)) || (now - started > 600);
+                if (done) { [LGInstallingApps() removeObjectForKey:bid]; changed = YES; }
             }
             if (changed) LGRefreshInstallButtons();
         }
